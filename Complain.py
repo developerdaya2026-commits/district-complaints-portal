@@ -3,7 +3,8 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
+import html
 import requests
 import base64
 import io
@@ -873,6 +874,118 @@ st.markdown("""
         font-weight: 600 !important;
         color: #1e3a8a !important;
     }
+
+    /* ── OFFICE CHAT & HELP DESK (WHATSAPP STYLE) ── */
+    .chat-container {
+        background: #ffffff;
+        border: 1.5px solid #cbd5e1;
+        border-radius: 12px;
+        padding: 16px 18px;
+        max-height: 480px;
+        overflow-y: auto;
+        margin: 10px 0 14px 0;
+        box-shadow: inset 0 1px 4px rgba(15, 23, 42, 0.05);
+    }
+    .chat-row {
+        display: flex;
+        width: 100%;
+        margin-bottom: 10px;
+    }
+    .chat-row-left { justify-content: flex-start; }
+    .chat-row-right { justify-content: flex-end; }
+    .chat-bubble-left {
+        background: #e2e8f0;
+        color: #0f172a;
+        border: 1px solid #cbd5e1;
+        border-radius: 12px 12px 12px 2px;
+        padding: 10px 14px;
+        max-width: 78%;
+        min-width: 240px;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    }
+    .chat-bubble-right {
+        background: #ccf2f4;
+        color: #0f172a;
+        border: 1px solid #99e2e6;
+        border-radius: 12px 12px 2px 12px;
+        padding: 10px 14px;
+        max-width: 78%;
+        min-width: 240px;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    }
+    .chat-bubble-broadcast {
+        background: #fef3c7;
+        color: #0f172a;
+        border: 1px solid #fcd34d;
+        border-left: 5px solid #d97706;
+        border-radius: 10px;
+        padding: 12px 16px;
+        width: 100%;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    }
+    .chat-header-line {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 4px;
+    }
+    .chat-sender {
+        font-size: 13px !important;
+        font-weight: 800 !important;
+        color: #0f172a !important;
+    }
+    .chat-body {
+        font-size: 14px !important;
+        line-height: 1.5 !important;
+        color: #1e293b !important;
+        word-wrap: break-word;
+    }
+    .chat-time {
+        font-size: 11px !important;
+        color: #475569 !important;
+        text-align: right;
+        margin-top: 5px;
+    }
+    .chat-badge-open {
+        background: #ef4444;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 11px !important;
+        font-weight: 700 !important;
+    }
+    .chat-badge-closed {
+        background: #10b981;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 11px !important;
+        font-weight: 700 !important;
+    }
+    .chat-badge-broadcast {
+        background: #d97706;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 11px !important;
+        font-weight: 700 !important;
+    }
+    .chat-open-pill {
+        display: inline-block;
+        background: #2563eb;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        padding: 6px 14px;
+        border-radius: 20px;
+        font-size: 13px !important;
+        font-weight: 700 !important;
+        margin-top: 28px;
+        box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -1166,6 +1279,211 @@ def load_monthly_attendance(month, year):
     except Exception as e:
         st.error(f"Error fetching attendance data: {e}")
         return pd.DataFrame()
+
+# ============================================================
+# 6A. OFFICE CHAT & HELP DESK HELPER FUNCTIONS (office_messages)
+# ============================================================
+def _is_chat_rls_error(err_msg):
+    low = str(err_msg).lower()
+    return ("row-level security" in low or "42501" in low or "unauthorized" in low)
+
+def _show_chat_rls_help(err_msg):
+    if _is_chat_rls_error(err_msg):
+        st.error(
+            "❌ **Supabase Table Permission Error (RLS Violation on `office_messages`):**\n\n"
+            "The `office_messages` table has Row-Level Security active without an **INSERT / UPDATE / SELECT** policy.\n"
+            "👉 In Supabase Dashboard -> **Database** -> **Tables** -> `office_messages` -> **RLS Policies**, add policies allowing `SELECT, INSERT, UPDATE` for `anon`, `authenticated`."
+        )
+    else:
+        st.error(f"Chat Database Error: {err_msg}")
+
+def format_chat_timestamp_ist(ts_val):
+    """Converts ISO timestamp string into clean IST (UTC+5:30) display string."""
+    if not ts_val or str(ts_val).strip() in ("", "None", "nan", "NaT"):
+        return ""
+    try:
+        raw = str(ts_val).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        else:
+            dt = dt + timedelta(hours=5, minutes=30)
+        return dt.strftime("%Y-%m-%d %I:%M %p")
+    except Exception:
+        return str(ts_val)[:16].replace("T", " ")
+
+def load_office_messages():
+    """Fetches all chat & broadcast messages from Supabase office_messages table."""
+    if supabase is None:
+        return pd.DataFrame()
+    try:
+        res = supabase.table("office_messages").select("*").order("created_at", desc=False).execute()
+        if res.data:
+            return pd.DataFrame(res.data)
+        return pd.DataFrame()
+    except Exception as e:
+        _show_chat_rls_help(e)
+        return pd.DataFrame()
+
+def send_office_message(sender_code, sender_name, sender_role, target_office_code, message_text):
+    """Inserts a new message or District circular into office_messages."""
+    if supabase is None or not str(message_text).strip():
+        return False
+    try:
+        payload = {
+            "sender_code": str(sender_code).strip(),
+            "sender_name": str(sender_name).strip(),
+            "sender_role": str(sender_role).strip(),
+            "target_office_code": str(target_office_code).strip(),
+            "message_text": str(message_text).strip(),
+            "status": "Open"
+        }
+        supabase.table("office_messages").insert(payload).execute()
+        return True
+    except Exception as e:
+        _show_chat_rls_help(e)
+        return False
+
+def reply_to_office_thread(target_office_code, admin_code, admin_display_name, reply_text):
+    """Replies to the latest unreplied Open message of an office, or posts a new District message."""
+    if supabase is None or not str(reply_text).strip():
+        return False
+    clean_reply = str(reply_text).strip()
+    target_code = str(target_office_code).strip()
+    try:
+        # Check if there is an unreplied Open message from this office to update admin_reply on
+        existing = (
+            supabase.table("office_messages")
+            .select("*")
+            .eq("sender_code", target_code)
+            .eq("status", "Open")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            latest_row = existing.data[0]
+            curr_rep = str(latest_row.get("admin_reply") or "").strip()
+            if not curr_rep:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                supabase.table("office_messages").update({
+                    "admin_reply": clean_reply,
+                    "replied_at": now_iso
+                }).eq("id", latest_row["id"]).execute()
+                return True
+
+        # Otherwise insert a fresh message row from District Admin targeting this office
+        return send_office_message(
+            sender_code=admin_code,
+            sender_name=admin_display_name,
+            sender_role="District",
+            target_office_code=target_code,
+            message_text=clean_reply
+        )
+    except Exception as e:
+        _show_chat_rls_help(e)
+        return False
+
+def update_office_thread_status(office_code, new_status="Closed"):
+    """Updates status (Open/Closed) for all messages belonging to a specific office thread."""
+    if supabase is None or not office_code:
+        return False
+    code = str(office_code).strip()
+    try:
+        supabase.table("office_messages").update({"status": new_status}).eq("sender_code", code).execute()
+        if code != "ALL":
+            supabase.table("office_messages").update({"status": new_status}).eq("target_office_code", code).execute()
+        return True
+    except Exception as e:
+        _show_chat_rls_help(e)
+        return False
+
+def render_chat_window(msg_df, viewer_role="District", viewer_code="", admin_label="DISTRICT IT MANAGER", empty_msg="💬 No messages yet. Start the conversation below!"):
+    """Renders WhatsApp-style chat bubbles inside a scrollable card container."""
+    if msg_df is None or msg_df.empty:
+        st.markdown(f'<div class="chat-container"><div style="text-align:center; color:#64748b; padding:36px 12px; font-size:14px;">{html.escape(empty_msg)}</div></div>', unsafe_allow_html=True)
+        return
+
+    bubbles = []
+    for _, row in msg_df.iterrows():
+        s_code = str(row.get("sender_code", "")).strip()
+        s_name = str(row.get("sender_name") or s_code or "Office").strip()
+        s_role = str(row.get("sender_role", "")).strip()
+        t_code = str(row.get("target_office_code", "")).strip()
+        msg_txt = str(row.get("message_text") or "").strip()
+        adm_rep = str(row.get("admin_reply") or "").strip()
+        status_val = str(row.get("status") or "Open").strip()
+        t_created = format_chat_timestamp_ist(row.get("created_at"))
+        t_replied = format_chat_timestamp_ist(row.get("replied_at"))
+
+        badge_cls = "chat-badge-open" if status_val.lower() == "open" else "chat-badge-closed"
+        safe_msg = html.escape(msg_txt).replace("\n", "<br>")
+        safe_sender = html.escape(s_name)
+
+        # Case 1: Broadcast / Circular message to ALL offices
+        if t_code == "ALL":
+            tag_you = " (You)" if viewer_role == "District" else ""
+            bubbles.append(
+                f'<div class="chat-row"><div class="chat-bubble-broadcast">'
+                f'<div class="chat-header-line"><span class="chat-sender">📢 CIRCULAR — {safe_sender}{tag_you}</span>'
+                f'<span class="chat-badge-broadcast">ALL OFFICES</span></div>'
+                f'<div class="chat-body">{safe_msg}</div>'
+                f'<div class="chat-time">@ {html.escape(t_created)}</div>'
+                f'</div></div>'
+            )
+            continue
+
+        # Case 2: Standard Office <-> District HQ message
+        is_from_district = (s_role.lower() == "district")
+        is_mine = (viewer_role == "District" and is_from_district) or (viewer_role != "District" and s_code == viewer_code)
+
+        if is_mine:
+            header_txt = f"{safe_sender} (You)" if viewer_role == "District" else f"{safe_sender} (You)"
+            if viewer_role == "District" and t_code and t_code in USER_REGISTRY:
+                target_lbl = html.escape(USER_REGISTRY[t_code]["name"])
+                header_txt = f"{safe_sender} (You) &rarr; {target_lbl}"
+            bubbles.append(
+                f'<div class="chat-row chat-row-right"><div class="chat-bubble-right">'
+                f'<div class="chat-header-line" style="justify-content:flex-end;"><span class="chat-sender">{header_txt}</span></div>'
+                f'<div class="chat-body">{safe_msg}</div>'
+                f'<div class="chat-time">@ {html.escape(t_created)}</div>'
+                f'</div></div>'
+            )
+        else:
+            sender_display = f"🏛️ District HQ ({safe_sender})" if is_from_district else safe_sender
+            status_badge = f'<span class="{badge_cls}">{html.escape(status_val)}</span>' if not is_from_district else ""
+            bubbles.append(
+                f'<div class="chat-row chat-row-left"><div class="chat-bubble-left">'
+                f'<div class="chat-header-line"><span class="chat-sender">{sender_display}</span>{status_badge}</div>'
+                f'<div class="chat-body">{safe_msg}</div>'
+                f'<div class="chat-time">@ {html.escape(t_created)}</div>'
+                f'</div></div>'
+            )
+
+        # Case 3: Render inline admin_reply paired with the Block's message row
+        if adm_rep:
+            safe_rep = html.escape(adm_rep).replace("\n", "<br>")
+            rep_time = t_replied or t_created
+            if viewer_role == "District":
+                rep_hdr = f"{html.escape(admin_label)} (You)"
+                bubbles.append(
+                    f'<div class="chat-row chat-row-right"><div class="chat-bubble-right">'
+                    f'<div class="chat-header-line" style="justify-content:flex-end;"><span class="chat-sender">{rep_hdr}</span></div>'
+                    f'<div class="chat-body">{safe_rep}</div>'
+                    f'<div class="chat-time">@ {html.escape(rep_time)}</div>'
+                    f'</div></div>'
+                )
+            else:
+                bubbles.append(
+                    f'<div class="chat-row chat-row-left"><div class="chat-bubble-left" style="background:#f0fdfa; border-color:#99e2e6;">'
+                    f'<div class="chat-header-line"><span class="chat-sender">🏛️ District HQ ({html.escape(admin_label)})</span></div>'
+                    f'<div class="chat-body">{safe_rep}</div>'
+                    f'<div class="chat-time">@ {html.escape(rep_time)}</div>'
+                    f'</div></div>'
+                )
+
+    full_html = '<div class="chat-container">' + "".join(bubbles) + '</div>'
+    st.markdown(full_html, unsafe_allow_html=True)
 
 def process_and_compress_file(uploaded_file):
     """Auto-compress images to crisp A4 print-ready resolution."""
@@ -1796,10 +2114,11 @@ else:
     if current_role == "Block":
         st.markdown(f"### 📝 Welcome — {assigned_office}")
 
-        tab_new, tab_report, tab_att = st.tabs([
+        tab_new, tab_report, tab_att, tab_chat = st.tabs([
             "🆕 File New Grievance",
             "📊 My Office Reports & ATR",
-            "📅 Monthly Attendance"
+            "📅 Monthly Attendance",
+            "💬 Office Chat & Help Desk"
         ])
 
         # ── TAB 1: FILE NEW GRIEVANCE ──
@@ -2065,6 +2384,59 @@ else:
                             elif skipped_names:
                                 st.warning(f"All {len(skipped_names)} employee(s) were excluded from this month's transmission.")
 
+        # ── TAB 4: OFFICE CHAT & HELP DESK (BLOCK <-> DISTRICT HQ) ──
+        with tab_chat:
+            hc1, hc2, hc3 = st.columns([3.8, 2.0, 1.3])
+            with hc1:
+                st.subheader(f"💬 Office Chat & Help Desk — {assigned_office}")
+            blk_all_msgs = load_office_messages()
+            if not blk_all_msgs.empty:
+                blk_view_df = blk_all_msgs[
+                    (blk_all_msgs["target_office_code"].astype(str).str.strip() == "ALL") |
+                    (blk_all_msgs["sender_code"].astype(str).str.strip() == current_code) |
+                    (blk_all_msgs["target_office_code"].astype(str).str.strip() == current_code)
+                ].copy()
+                blk_open_cnt = len(blk_view_df[blk_view_df["status"].astype(str).str.lower() == "open"])
+            else:
+                blk_view_df = pd.DataFrame()
+                blk_open_cnt = 0
+
+            with hc2:
+                st.markdown(f'<div class="chat-open-pill" style="margin-top:8px;">💬 {blk_open_cnt} Active / Open Messages</div>', unsafe_allow_html=True)
+            with hc3:
+                if st.button("🔄 Refresh Chat", key="blk_refresh_chat", use_container_width=True):
+                    st.rerun()
+
+            st.caption("View official District HQ circulars (highlighted in amber) and chat live with District IT Manager / HQ Desk.")
+            render_chat_window(
+                blk_view_df,
+                viewer_role="Block",
+                viewer_code=current_code,
+                admin_label="DISTRICT IT MANAGER",
+                empty_msg="💬 No messages or District circulars yet. Type a query below to start a help desk conversation with District HQ."
+            )
+
+            with st.form("blk_chat_send_form", clear_on_submit=True):
+                bc1, bc2 = st.columns([5.2, 1.4])
+                with bc1:
+                    blk_msg_input = st.text_input(
+                        "Message to District HQ",
+                        placeholder=f"Type your query or message to District HQ ({assigned_office})...",
+                        label_visibility="collapsed",
+                        key="blk_chat_input_box"
+                    )
+                with bc2:
+                    blk_send_submitted = st.form_submit_button("✈️ Send Message", use_container_width=True)
+
+                if blk_send_submitted:
+                    if not blk_msg_input.strip():
+                        st.warning("Please enter a message before sending.")
+                    else:
+                        blk_sender_lbl = f"{assigned_office} ({officer_name})" if officer_name and officer_name != "Authorized Officer" else assigned_office
+                        if send_office_message(current_code, blk_sender_lbl, "Block", current_code, blk_msg_input):
+                            st.success("✅ Message sent to District HQ!")
+                            st.rerun()
+
 
     # ====================================================
     # ROLE B: DISTRICT ADMIN DASHBOARD (DM LEVEL)
@@ -2072,12 +2444,13 @@ else:
     else:
         st.markdown("### 📊 Command Control Centre — District Administration")
 
-        adm_tab1, adm_tab2, adm_tab3, adm_tab4, adm_tab5 = st.tabs([
+        adm_tab1, adm_tab2, adm_tab3, adm_tab4, adm_tab5, adm_tab6 = st.tabs([
             "🔍 Live Grievance Explorer",
             "📈 Operational & ATR Analytics",
             "⚙️ Action Taken Cell (ATR)",
             "🛡️ Security Desk",
-            "📑 Attendance & Payroll Portal"
+            "📑 Attendance & Payroll Portal",
+            "💬 Office Chat & Help Desk"
         ])
 
         # ── TAB 1: LIVE GRIEVANCE EXPLORER ──
@@ -3097,6 +3470,153 @@ else:
                                     st.error(f"Failed to delete: {d_err}")
                 else:
                     st.info("No employee profiles found in database.")
+
+        # ── TAB 6: OFFICE CHAT & HELP DESK (ALL OFFICES + BROADCAST CIRCULARS) ──
+        with adm_tab6:
+            all_chat_df = load_office_messages()
+
+            # Compute open thread/message counts per office
+            office_codes = [k for k, v in USER_REGISTRY.items() if v.get("role") != "District"]
+            open_by_office = {}
+            total_open_cnt = 0
+            if not all_chat_df.empty and "status" in all_chat_df.columns:
+                open_rows = all_chat_df[all_chat_df["status"].astype(str).str.strip().str.lower() == "open"]
+                total_open_cnt = len(open_rows)
+                for _, o_row in open_rows.iterrows():
+                    s_c = str(o_row.get("sender_code", "")).strip()
+                    t_c = str(o_row.get("target_office_code", "")).strip()
+                    key_c = s_c if s_c in USER_REGISTRY and s_c != current_code else t_c
+                    if key_c and key_c != "ALL" and key_c in USER_REGISTRY:
+                        open_by_office[key_c] = open_by_office.get(key_c, 0) + 1
+
+            sorted_office_codes = sorted(
+                office_codes,
+                key=lambda c: (-open_by_office.get(c, 0), USER_REGISTRY[c]["name"])
+            )
+            thread_options = ["ALL_THREADS", "ALL"] + sorted_office_codes
+
+            def format_thread_opt(code):
+                if code == "ALL_THREADS":
+                    return "🌐 ALL-THREADS (All Offices & Circulars Feed)"
+                if code == "ALL":
+                    return "📢 BROADCAST (Circulate Message to All Offices)"
+                o_name = USER_REGISTRY.get(code, {}).get("name", code)
+                cnt = open_by_office.get(code, 0)
+                return f"{code} ({o_name}) — 🔴 {cnt} Open" if cnt > 0 else f"{code} ({o_name})"
+
+            chat_top1, chat_top2, chat_top3 = st.columns([3.6, 2.0, 1.3])
+            with chat_top1:
+                sel_thread = st.selectbox(
+                    "Select Office Thread",
+                    thread_options,
+                    format_func=format_thread_opt,
+                    key="adm_chat_thread_sel"
+                )
+            with chat_top2:
+                st.markdown(f'<div class="chat-open-pill">{total_open_cnt} Open Threads / Messages</div>', unsafe_allow_html=True)
+            with chat_top3:
+                st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+                if st.button("🔄 Refresh Chat", key="adm_refresh_chat_btn", use_container_width=True):
+                    st.rerun()
+
+            # Filter messages according to selected thread
+            if all_chat_df.empty:
+                view_chat_df = pd.DataFrame()
+            elif sel_thread == "ALL_THREADS":
+                view_chat_df = all_chat_df.copy()
+            elif sel_thread == "ALL":
+                view_chat_df = all_chat_df[all_chat_df["target_office_code"].astype(str).str.strip() == "ALL"].copy()
+            else:
+                view_chat_df = all_chat_df[
+                    (all_chat_df["sender_code"].astype(str).str.strip() == sel_thread) |
+                    (all_chat_df["target_office_code"].astype(str).str.strip() == sel_thread)
+                ].copy()
+
+            admin_title = designation if (designation and designation != "Desk Representative") else "DISTRICT IT MANAGER"
+            render_chat_window(
+                view_chat_df,
+                viewer_role="District",
+                viewer_code=current_code,
+                admin_label=admin_title,
+                empty_msg="💬 No messages in this thread yet. Send a direct message or broadcast a circular below!"
+            )
+
+            # Determine target office for sending reply / circular
+            if sel_thread == "ALL_THREADS":
+                # Pick latest open office by default if available, else Broadcast ALL
+                latest_open_office = next((c for c in sorted_office_codes if open_by_office.get(c, 0) > 0), "ALL")
+                reply_target_opts = ["ALL"] + sorted_office_codes
+                default_rep_idx = reply_target_opts.index(latest_open_office) if latest_open_office in reply_target_opts else 0
+
+                def format_reply_target(code):
+                    if code == "ALL":
+                        return "📢 ALL OFFICES — Circulate Notice / Circular to Everyone"
+                    return f"{code} — {USER_REGISTRY.get(code, {}).get('name', code)}"
+
+                reply_target_code = st.selectbox(
+                    "Send Reply / Circulate Message To:",
+                    reply_target_opts,
+                    index=default_rep_idx,
+                    format_func=format_reply_target,
+                    key="adm_chat_quick_target"
+                )
+            else:
+                reply_target_code = sel_thread
+
+            if reply_target_code == "ALL":
+                input_placeholder = "Type an official circular / announcement to circulate to ALL offices..."
+                submit_btn_label = "📢 Circulate to All"
+            else:
+                target_off_name = USER_REGISTRY.get(reply_target_code, {}).get("name", reply_target_code)
+                input_placeholder = f"Type a reply or message to {target_off_name} ({reply_target_code})..."
+                submit_btn_label = "✈️ Send Reply"
+
+            with st.form("adm_chat_reply_form", clear_on_submit=True):
+                rep_c1, rep_c2 = st.columns([5.2, 1.4])
+                with rep_c1:
+                    adm_msg_txt = st.text_input(
+                        "Reply / Circular Input",
+                        placeholder=input_placeholder,
+                        label_visibility="collapsed",
+                        key="adm_chat_reply_input"
+                    )
+                with rep_c2:
+                    adm_send_btn = st.form_submit_button(submit_btn_label, use_container_width=True)
+
+                if adm_send_btn:
+                    if not adm_msg_txt.strip():
+                        st.warning("Please enter a message before sending.")
+                    elif reply_target_code == "ALL":
+                        if send_office_message(current_code, admin_title, "District", "ALL", adm_msg_txt):
+                            st.success("📢 Message circulated to ALL offices successfully!")
+                            st.rerun()
+                    else:
+                        if reply_to_office_thread(reply_target_code, current_code, admin_title, adm_msg_txt):
+                            st.success(f"✅ Reply sent to {USER_REGISTRY.get(reply_target_code, {}).get('name', reply_target_code)}!")
+                            st.rerun()
+
+            # Resolve / Close or Reopen Thread Controls
+            if reply_target_code != "ALL" and not all_chat_df.empty:
+                t_rows = all_chat_df[
+                    (all_chat_df["sender_code"].astype(str).str.strip() == reply_target_code) |
+                    (all_chat_df["target_office_code"].astype(str).str.strip() == reply_target_code)
+                ]
+                has_open = (t_rows["status"].astype(str).str.strip().str.lower() == "open").any() if not t_rows.empty else False
+                has_closed = (t_rows["status"].astype(str).str.strip().str.lower() == "closed").any() if not t_rows.empty else False
+
+                act_c1, act_c2, _ = st.columns([2.2, 2.0, 3.8])
+                with act_c1:
+                    if has_open:
+                        if st.button("🔒 Resolve & Close Thread", key=f"btn_close_thread_{reply_target_code}", use_container_width=True):
+                            if update_office_thread_status(reply_target_code, "Closed"):
+                                st.success(f"🔒 Thread for {reply_target_code} marked as Closed.")
+                                st.rerun()
+                with act_c2:
+                    if has_closed:
+                        if st.button("🔓 Reopen Thread", key=f"btn_reopen_thread_{reply_target_code}", use_container_width=True):
+                            if update_office_thread_status(reply_target_code, "Open"):
+                                st.success(f"🔓 Thread for {reply_target_code} reopened.")
+                                st.rerun()
 
 # ============================================================
 # FOOTER
