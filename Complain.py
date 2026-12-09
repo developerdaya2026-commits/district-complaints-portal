@@ -986,6 +986,29 @@ st.markdown("""
         margin-top: 28px;
         box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
     }
+    @keyframes chatBannerPulse {
+        0%, 100% {
+            background-color: #fef2f2;
+            border-color: #ef4444;
+            box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.35);
+        }
+        50% {
+            background-color: #fee2e2;
+            border-color: #dc2626;
+            box-shadow: 0 0 12px 2px rgba(239, 68, 68, 0.28);
+        }
+    }
+    .chat-unread-banner {
+        border: 1.5px solid #ef4444;
+        border-left: 5px solid #dc2626;
+        border-radius: 10px;
+        padding: 10px 14px;
+        margin-bottom: 10px;
+        color: #991b1b !important;
+        font-size: 14px !important;
+        font-weight: 700 !important;
+        animation: chatBannerPulse 1.4s ease-in-out infinite;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -1484,6 +1507,109 @@ def render_chat_window(msg_df, viewer_role="District", viewer_code="", admin_lab
 
     full_html = '<div class="chat-container">' + "".join(bubbles) + '</div>'
     st.markdown(full_html, unsafe_allow_html=True)
+
+def _parse_utc_dt(ts_val):
+    """Safely parses an ISO timestamp into a timezone-aware UTC datetime."""
+    if not ts_val or str(ts_val).strip() in ("", "None", "nan", "NaT"):
+        return None
+    try:
+        raw = str(ts_val).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+def get_chat_unread_info(all_msgs_df, user_role, user_code):
+    """Returns (unread_count, latest_incoming_dt) for blinking tab badge alert."""
+    if all_msgs_df is None or all_msgs_df.empty:
+        return 0, None
+
+    last_seen_dt = _parse_utc_dt(st.session_state.get(f"chat_last_seen_{user_code}", ""))
+    unread_cnt = 0
+    latest_dt = None
+
+    for _, row in all_msgs_df.iterrows():
+        s_code = str(row.get("sender_code", "")).strip()
+        s_role = str(row.get("sender_role", "")).strip().lower()
+        t_code = str(row.get("target_office_code", "")).strip()
+        adm_rep = str(row.get("admin_reply") or "").strip()
+        status_val = str(row.get("status") or "Open").strip().lower()
+
+        event_dts = []
+        if user_role == "Block":
+            # New broadcast circular or direct message from District Admin
+            if s_role == "district" and t_code in ("ALL", user_code) and status_val == "open":
+                ev = _parse_utc_dt(row.get("created_at"))
+                if ev:
+                    event_dts.append(ev)
+            # Admin reply on this office's message
+            if s_code == user_code and adm_rep:
+                ev = _parse_utc_dt(row.get("replied_at") or row.get("created_at"))
+                if ev:
+                    event_dts.append(ev)
+        else:
+            # District Admin: Open incoming queries from Block/Subdivision offices
+            if s_role != "district" and status_val == "open":
+                ev = _parse_utc_dt(row.get("created_at"))
+                if ev and (not adm_rep or (last_seen_dt is None or ev > last_seen_dt)):
+                    event_dts.append(ev)
+
+        for ev_dt in event_dts:
+            if latest_dt is None or ev_dt > latest_dt:
+                latest_dt = ev_dt
+            if last_seen_dt is None or ev_dt > last_seen_dt:
+                unread_cnt += 1
+
+    return unread_cnt, latest_dt
+
+def mark_chat_as_read(user_code, latest_dt=None):
+    """Marks messages up to latest_dt (or now) as read in session_state."""
+    ref_dt = latest_dt if latest_dt is not None else datetime.now(timezone.utc)
+    if ref_dt.tzinfo is None:
+        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+    # Use the later of ref_dt and current UTC time so nothing already visible re-triggers
+    now_dt = datetime.now(timezone.utc)
+    final_dt = ref_dt if ref_dt > now_dt else now_dt
+    st.session_state[f"chat_last_seen_{user_code}"] = final_dt.isoformat()
+
+def inject_chat_blink_css(tab_index):
+    """Injects an eye-catching blinking/pulsing animation on the Chat Tab button."""
+    st.markdown(f"""
+    <style>
+        @keyframes chatTabBlink {{
+            0%, 100% {{
+                background: #fef2f2 !important;
+                border-color: #ef4444 !important;
+                box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55) !important;
+            }}
+            50% {{
+                background: #fee2e2 !important;
+                border-color: #dc2626 !important;
+                box-shadow: 0 0 14px 3px rgba(239, 68, 68, 0.45) !important;
+            }}
+        }}
+        @keyframes chatTabActiveGlow {{
+            0%, 100% {{ box-shadow: 0 4px 10px rgba(30, 58, 138, 0.3), 0 0 0 0 rgba(239, 68, 68, 0.5) !important; }}
+            50% {{ box-shadow: 0 4px 10px rgba(30, 58, 138, 0.3), 0 0 12px 3px rgba(239, 68, 68, 0.55) !important; }}
+        }}
+        .stTabs [data-baseweb="tab-list"] button[role="tab"]:nth-of-type({tab_index}):not([aria-selected="true"]) {{
+            animation: chatTabBlink 1.25s ease-in-out infinite !important;
+            border: 1.5px solid #ef4444 !important;
+        }}
+        .stTabs [data-baseweb="tab-list"] button[role="tab"]:nth-of-type({tab_index}):not([aria-selected="true"]) * {{
+            color: #991b1b !important;
+            -webkit-text-fill-color: #991b1b !important;
+            font-weight: 800 !important;
+        }}
+        .stTabs [data-baseweb="tab-list"] button[role="tab"]:nth-of-type({tab_index})[aria-selected="true"] {{
+            animation: chatTabActiveGlow 1.25s ease-in-out infinite !important;
+        }}
+    </style>
+    """, unsafe_allow_html=True)
 
 def process_and_compress_file(uploaded_file):
     """Auto-compress images to crisp A4 print-ready resolution."""
@@ -2108,17 +2234,25 @@ else:
             raw_atr_file = str(row_data.get('ATR Response File URL', ''))
             render_file_action_button(raw_atr_file, btn_label="📄 View ATR Document", key_id=f"{key_prefix}_atr_{row_data.get('Complaint ID')}")
 
+    # Pre-fetch Office Chat messages once per run for live "🔴 New" tab badge
+    shared_chat_df = load_office_messages()
+
     # ====================================================
     # ROLE A: BLOCK PORTAL
     # ====================================================
     if current_role == "Block":
         st.markdown(f"### 📝 Welcome — {assigned_office}")
 
+        blk_unread_cnt, blk_latest_dt = get_chat_unread_info(shared_chat_df, "Block", current_code)
+        blk_chat_tab_title = "💬 Office Chat & Help Desk 🔴 New" if blk_unread_cnt > 0 else "💬 Office Chat & Help Desk"
+        if blk_unread_cnt > 0:
+            inject_chat_blink_css(tab_index=4)
+
         tab_new, tab_report, tab_att, tab_chat = st.tabs([
             "🆕 File New Grievance",
             "📊 My Office Reports & ATR",
             "📅 Monthly Attendance",
-            "💬 Office Chat & Help Desk"
+            blk_chat_tab_title
         ])
 
         # ── TAB 1: FILE NEW GRIEVANCE ──
@@ -2389,7 +2523,7 @@ else:
             hc1, hc2, hc3 = st.columns([3.8, 2.0, 1.3])
             with hc1:
                 st.subheader(f"💬 Office Chat & Help Desk — {assigned_office}")
-            blk_all_msgs = load_office_messages()
+            blk_all_msgs = shared_chat_df
             if not blk_all_msgs.empty:
                 blk_view_df = blk_all_msgs[
                     (blk_all_msgs["target_office_code"].astype(str).str.strip() == "ALL") |
@@ -2406,6 +2540,18 @@ else:
             with hc3:
                 if st.button("🔄 Refresh Chat", key="blk_refresh_chat", use_container_width=True):
                     st.rerun()
+
+            if blk_unread_cnt > 0:
+                ub1, ub2 = st.columns([4.8, 1.6])
+                with ub1:
+                    st.markdown(
+                        f'<div class="chat-unread-banner">🔴 {blk_unread_cnt} New Message(s) / Circular from District HQ — Click "Mark as Read" after reading!</div>',
+                        unsafe_allow_html=True
+                    )
+                with ub2:
+                    if st.button("✅ Mark as Read", key="blk_mark_chat_read", use_container_width=True):
+                        mark_chat_as_read(current_code, blk_latest_dt)
+                        st.rerun()
 
             st.caption("View official District HQ circulars (highlighted in amber) and chat live with District IT Manager / HQ Desk.")
             render_chat_window(
@@ -2434,6 +2580,7 @@ else:
                     else:
                         blk_sender_lbl = f"{assigned_office} ({officer_name})" if officer_name and officer_name != "Authorized Officer" else assigned_office
                         if send_office_message(current_code, blk_sender_lbl, "Block", current_code, blk_msg_input):
+                            mark_chat_as_read(current_code, blk_latest_dt)
                             st.success("✅ Message sent to District HQ!")
                             st.rerun()
 
@@ -2444,13 +2591,18 @@ else:
     else:
         st.markdown("### 📊 Command Control Centre — District Administration")
 
+        adm_unread_cnt, adm_latest_dt = get_chat_unread_info(shared_chat_df, "District", current_code)
+        adm_chat_tab_title = "💬 Office Chat & Help Desk 🔴 New" if adm_unread_cnt > 0 else "💬 Office Chat & Help Desk"
+        if adm_unread_cnt > 0:
+            inject_chat_blink_css(tab_index=6)
+
         adm_tab1, adm_tab2, adm_tab3, adm_tab4, adm_tab5, adm_tab6 = st.tabs([
             "🔍 Live Grievance Explorer",
             "📈 Operational & ATR Analytics",
             "⚙️ Action Taken Cell (ATR)",
             "🛡️ Security Desk",
             "📑 Attendance & Payroll Portal",
-            "💬 Office Chat & Help Desk"
+            adm_chat_tab_title
         ])
 
         # ── TAB 1: LIVE GRIEVANCE EXPLORER ──
@@ -3473,7 +3625,19 @@ else:
 
         # ── TAB 6: OFFICE CHAT & HELP DESK (ALL OFFICES + BROADCAST CIRCULARS) ──
         with adm_tab6:
-            all_chat_df = load_office_messages()
+            all_chat_df = shared_chat_df
+
+            if adm_unread_cnt > 0:
+                aub1, aub2 = st.columns([4.8, 1.6])
+                with aub1:
+                    st.markdown(
+                        f'<div class="chat-unread-banner">🔴 {adm_unread_cnt} New / Unread Message(s) from Offices — Reply or click "Mark Alert Read".</div>',
+                        unsafe_allow_html=True
+                    )
+                with aub2:
+                    if st.button("✅ Mark Alert Read", key="adm_mark_chat_read", use_container_width=True):
+                        mark_chat_as_read(current_code, adm_latest_dt)
+                        st.rerun()
 
             # Compute open thread/message counts per office
             office_codes = [k for k, v in USER_REGISTRY.items() if v.get("role") != "District"]
@@ -3588,10 +3752,12 @@ else:
                         st.warning("Please enter a message before sending.")
                     elif reply_target_code == "ALL":
                         if send_office_message(current_code, admin_title, "District", "ALL", adm_msg_txt):
+                            mark_chat_as_read(current_code, adm_latest_dt)
                             st.success("📢 Message circulated to ALL offices successfully!")
                             st.rerun()
                     else:
                         if reply_to_office_thread(reply_target_code, current_code, admin_title, adm_msg_txt):
+                            mark_chat_as_read(current_code, adm_latest_dt)
                             st.success(f"✅ Reply sent to {USER_REGISTRY.get(reply_target_code, {}).get('name', reply_target_code)}!")
                             st.rerun()
 
