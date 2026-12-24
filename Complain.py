@@ -428,6 +428,51 @@ st.markdown("""
         color: #ffffff !important;
         border-color: #3b82f6 !important;
     }
+    /* Sidebar RTPS Portal Link Button */
+    [data-testid="stSidebar"] [data-testid="stLinkButton"] a,
+    [data-testid="stSidebar"] .stLinkButton > a {
+        background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%) !important;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        border: 1px solid rgba(147, 197, 253, 0.45) !important;
+        border-radius: 10px !important;
+        font-size: 15px !important;
+        font-weight: 700 !important;
+        padding: 10px 18px !important;
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35) !important;
+        text-decoration: none !important;
+        transition: all 0.2s ease !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stLinkButton"] a *,
+    [data-testid="stSidebar"] .stLinkButton > a * {
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stLinkButton"] a:hover,
+    [data-testid="stSidebar"] .stLinkButton > a:hover {
+        background: linear-gradient(135deg, #0369a1 0%, #1d4ed8 100%) !important;
+        transform: translateY(-1px) !important;
+        box-shadow: 0 6px 16px rgba(37, 99, 235, 0.45) !important;
+    }
+    /* Sidebar Expander Contrast */
+    [data-testid="stSidebar"] [data-testid="stExpander"] {
+        background: rgba(255, 255, 255, 0.05) !important;
+        border: 1px solid rgba(255, 255, 255, 0.14) !important;
+        border-radius: 10px !important;
+        margin-top: 8px !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary p,
+    [data-testid="stSidebar"] .streamlit-expanderHeader p {
+        color: #93c5fd !important;
+        -webkit-text-fill-color: #93c5fd !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+    }
+    [data-testid="stSidebar"] .stTextInput label {
+        color: #cbd5e1 !important;
+        -webkit-text-fill-color: #cbd5e1 !important;
+        font-size: 12.5px !important;
+    }
 
     /* ════════════════════════════════════════════════════════
        ── CRITICAL FIX: ALL DROPDOWNS / SELECT BOXES ──
@@ -1038,6 +1083,20 @@ USER_REGISTRY = {
 }
 
 # ============================================================
+# 4A. EXTERNAL PORTAL LINKS (PASTE YOUR RTPS LINK BELOW)
+# ============================================================
+RTPS_PORTAL_URL = "https://rtps-portal-nawada.onrender.com/"  # <-- Paste your custom RTPS Portal link here
+
+def normalize_portal_url(raw_url, fallback=RTPS_PORTAL_URL):
+    """Ensures external portal URLs always include https:// or http:// scheme."""
+    val = str(raw_url or "").strip()
+    if not val:
+        return fallback
+    if not val.lower().startswith(("http://", "https://")):
+        val = "https://" + val
+    return val
+
+# ============================================================
 # 5. SESSION STATE PERSISTENCE
 # ============================================================
 for key, default in [
@@ -1046,6 +1105,7 @@ for key, default in [
     ("current_user", None),
     ("otp_sent", False),
     ("temp_uid", None),
+    ("rtps_portal_url", RTPS_PORTAL_URL),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -2157,6 +2217,30 @@ else:
             </div>
         </div>
     """, unsafe_allow_html=True)
+
+    # ── LEFT SIDEBAR MENU: RTPS PORTAL (BELOW PROFILE) ──
+    st.sidebar.markdown(
+        '<p style="color:#93c5fd !important; font-size:11.5px !important; font-weight:700 !important; '
+        'letter-spacing:0.9px !important; text-transform:uppercase !important; margin:4px 0 8px 2px !important;">'
+        '🌐 External Portal Menu</p>',
+        unsafe_allow_html=True
+    )
+    active_rtps_url = normalize_portal_url(st.session_state.get("rtps_portal_url", RTPS_PORTAL_URL))
+    st.sidebar.link_button("🌐 RTPS Portal", active_rtps_url, use_container_width=True)
+
+    with st.sidebar.expander("🔗 Paste / Edit RTPS Link", expanded=False):
+        pasted_rtps_url = st.text_input(
+            "RTPS Portal URL",
+            value=active_rtps_url,
+            placeholder="https://serviceonline.bihar.gov.in/",
+            key="sidebar_rtps_link_input"
+        )
+        if st.button("💾 Save RTPS Link", key="btn_save_rtps_link", use_container_width=True):
+            clean_rtps = normalize_portal_url(pasted_rtps_url)
+            st.session_state["rtps_portal_url"] = clean_rtps
+            st.success("✅ RTPS link updated!")
+            st.rerun()
+        st.caption(f"Active link: {active_rtps_url}")
 
     # Sidebar action buttons
     st.sidebar.markdown("---")
