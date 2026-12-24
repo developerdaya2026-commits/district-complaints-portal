@@ -1079,7 +1079,7 @@ USER_REGISTRY = {
 # ============================================================
 # 4A. EXTERNAL PORTAL LINKS (PASTE YOUR LINK BELOW)
 # ============================================================
-RTPS_PORTAL_URL = "https://serviceonline.bihar.gov.in/"  # <-- Paste your RTPS Monitoring Portal link here
+RTPS_PORTAL_URL = "https://rtps-portal-nawada.onrender.com/"  # RTPS Monitoring Portal — District Administration, Nawada (Bihar)
 EMAIL_DIRECTORY_PORTAL_URL = "https://email.gov.in/"    # <-- Official NIC / Gov Email Portal link
 
 def normalize_portal_url(raw_url, fallback=RTPS_PORTAL_URL):
