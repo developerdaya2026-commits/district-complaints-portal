@@ -8,6 +8,8 @@ import html
 import requests
 import base64
 import io
+import re
+import zipfile
 import calendar
 from PIL import Image
 from supabase import create_client, Client
@@ -428,7 +430,17 @@ st.markdown("""
         color: #ffffff !important;
         border-color: #3b82f6 !important;
     }
-    /* Sidebar RTPS Portal Link Button */
+    [data-testid="stSidebar"] .stButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #1d4ed8 0%, #3b82f6 100%) !important;
+        color: #ffffff !important;
+        border: 1px solid #93c5fd !important;
+        box-shadow: 0 3px 10px rgba(59, 130, 246, 0.35) !important;
+    }
+    [data-testid="stSidebar"] .stButton > button[kind="primary"] * {
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+    }
+    /* Sidebar RTPS Monitoring Portal Link Button */
     [data-testid="stSidebar"] [data-testid="stLinkButton"] a,
     [data-testid="stSidebar"] .stLinkButton > a {
         background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%) !important;
@@ -436,12 +448,13 @@ st.markdown("""
         -webkit-text-fill-color: #ffffff !important;
         border: 1px solid rgba(147, 197, 253, 0.45) !important;
         border-radius: 10px !important;
-        font-size: 15px !important;
+        font-size: 14.5px !important;
         font-weight: 700 !important;
-        padding: 10px 18px !important;
+        padding: 10px 16px !important;
         box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35) !important;
         text-decoration: none !important;
         transition: all 0.2s ease !important;
+        margin-bottom: 6px !important;
     }
     [data-testid="stSidebar"] [data-testid="stLinkButton"] a *,
     [data-testid="stSidebar"] .stLinkButton > a * {
@@ -453,25 +466,6 @@ st.markdown("""
         background: linear-gradient(135deg, #0369a1 0%, #1d4ed8 100%) !important;
         transform: translateY(-1px) !important;
         box-shadow: 0 6px 16px rgba(37, 99, 235, 0.45) !important;
-    }
-    /* Sidebar Expander Contrast */
-    [data-testid="stSidebar"] [data-testid="stExpander"] {
-        background: rgba(255, 255, 255, 0.05) !important;
-        border: 1px solid rgba(255, 255, 255, 0.14) !important;
-        border-radius: 10px !important;
-        margin-top: 8px !important;
-    }
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary p,
-    [data-testid="stSidebar"] .streamlit-expanderHeader p {
-        color: #93c5fd !important;
-        -webkit-text-fill-color: #93c5fd !important;
-        font-size: 13px !important;
-        font-weight: 600 !important;
-    }
-    [data-testid="stSidebar"] .stTextInput label {
-        color: #cbd5e1 !important;
-        -webkit-text-fill-color: #cbd5e1 !important;
-        font-size: 12.5px !important;
     }
 
     /* ════════════════════════════════════════════════════════
@@ -1083,9 +1077,10 @@ USER_REGISTRY = {
 }
 
 # ============================================================
-# 4A. EXTERNAL PORTAL LINKS (PASTE YOUR RTPS LINK BELOW)
+# 4A. EXTERNAL PORTAL LINKS (PASTE YOUR LINK BELOW)
 # ============================================================
-RTPS_PORTAL_URL = "https://rtps-portal-nawada.onrender.com/"  # <-- Paste your custom RTPS Portal link here
+RTPS_PORTAL_URL = "https://serviceonline.bihar.gov.in/"  # <-- Paste your RTPS Monitoring Portal link here
+EMAIL_DIRECTORY_PORTAL_URL = "https://email.gov.in/"    # <-- Official NIC / Gov Email Portal link
 
 def normalize_portal_url(raw_url, fallback=RTPS_PORTAL_URL):
     """Ensures external portal URLs always include https:// or http:// scheme."""
@@ -1105,7 +1100,7 @@ for key, default in [
     ("current_user", None),
     ("otp_sent", False),
     ("temp_uid", None),
-    ("rtps_portal_url", RTPS_PORTAL_URL),
+    ("active_sidebar_page", "Dashboard"),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -1850,6 +1845,697 @@ def upload_file_to_supabase(uploaded_file, file_prefix="complaint"):
         return ""
 
 # ============================================================
+# 6B. CERTIFICATE UPLOAD, IMPORTANT LETTERS & EMAIL DIRECTORY
+# ============================================================
+
+def _slug_field(text, default_val="NA", max_len=36):
+    """Sanitizes text for safe storage filenames while preserving readability."""
+    raw = str(text or "").strip()
+    cleaned = re.sub(r'[^A-Za-z0-9\s\-]+', '', raw)
+    cleaned = re.sub(r'\s+', '_', cleaned.strip())
+    cleaned = re.sub(r'_+', '_', cleaned).strip('_')
+    if not cleaned:
+        # Preserve deterministic non-empty label if input had only non-ASCII chars
+        return f"{default_val}_{abs(hash(raw)) % 10000}" if raw else default_val
+    return cleaned[:max_len]
+
+def _unslug_field(slug_txt):
+    return str(slug_txt or "").replace("_", " ").strip()
+
+def list_bucket_objects_by_prefix(search_prefix, bucket_name="complaint-documents"):
+    """Lists objects in Supabase Storage matching a filename prefix."""
+    try:
+        sb_url = st.secrets["supabase"]["SUPABASE_URL"].rstrip("/")
+        sb_key = st.secrets["supabase"]["SUPABASE_KEY"]
+        headers = {
+            "apikey": sb_key,
+            "Authorization": f"Bearer {sb_key}",
+            "Content-Type": "application/json"
+        }
+        resp = requests.post(
+            f"{sb_url}/storage/v1/object/list/{bucket_name}",
+            headers=headers,
+            json={"prefix": "", "limit": 1000, "search": search_prefix},
+            timeout=15
+        )
+        if resp.status_code == 200:
+            items = resp.json() or []
+            return [it for it in items if str(it.get("name", "")).startswith(search_prefix)]
+    except Exception:
+        pass
+    return []
+
+def upload_exact_named_file(uploaded_file, exact_filename, bucket_name="complaint-documents"):
+    """Uploads an uploaded_file to Supabase Storage with an exact structured filename."""
+    if uploaded_file is None or supabase is None:
+        return ""
+    try:
+        file_bytes, file_type, _, _ = process_and_compress_file(uploaded_file)
+        supabase.storage.from_(bucket_name).upload(
+            exact_filename,
+            file_bytes,
+            file_options={"content-type": file_type, "x-upsert": "true"}
+        )
+        return supabase.storage.from_(bucket_name).get_public_url(exact_filename)
+    except Exception as e:
+        st.error(f"Storage upload error: {e}")
+        return ""
+
+def delete_bucket_object(exact_filename, bucket_name="complaint-documents"):
+    """Deletes an object from Supabase Storage."""
+    if supabase is None or not exact_filename:
+        return False
+    try:
+        supabase.storage.from_(bucket_name).remove([exact_filename])
+        return True
+    except Exception as e:
+        st.error(f"Failed to delete file: {e}")
+        return False
+
+def render_portal_footer():
+    st.markdown("""
+        <div class="corporate-footer">
+            <div style="margin-bottom: 6px;">
+                <strong style="color: #1e3a8a;">🏛️ District IT Infrastructure Cell, Nawada HQ</strong>
+            </div>
+            <div>
+                Designed & Formulated for Government Optimization Protocols © 2026 |
+                <span style="color: #94a3b8;">Powered by Supabase & Streamlit</span>
+            </div>
+        </div>
+    """, unsafe_allow_html=True)
+
+DEFAULT_EMAIL_DIRECTORY = [
+    {"office_name": "District Magistrate Office, Nawada", "officer_name": "District Magistrate (DM)", "designation": "District Magistrate", "email": "dm-nawada.bih@nic.in", "category": "District HQ", "mobile": "06324-212222"},
+    {"office_name": "District IT Cell (Collectorate Nawada)", "officer_name": "Dayanand Thakur", "designation": "District IT Manager", "email": "ditm-nawada@bihar.gov.in", "category": "District HQ", "mobile": ""},
+    {"office_name": "NIC District Centre, Nawada", "officer_name": "DIO NIC Nawada", "designation": "District Informatics Officer", "email": "bihnaw@nic.in", "category": "District HQ", "mobile": ""},
+    {"office_name": "DM RTPS Cell (Nawada HQ)", "officer_name": "RTPS Nodal Officer", "designation": "RTPS Cell HQ", "email": "rtps-nawada-bih@gov.in", "category": "District HQ", "mobile": ""},
+    {"office_name": "Sadar Subdivision Office (Nawada)", "officer_name": "Sub-Divisional Officer", "designation": "SDO Nawada Sadar", "email": "sdo-nawada-bih@nic.in", "category": "Subdivision", "mobile": ""},
+    {"office_name": "Rajauli Subdivision Office", "officer_name": "Sub-Divisional Officer", "designation": "SDO Rajauli", "email": "sdo-rajauli-bih@nic.in", "category": "Subdivision", "mobile": ""},
+    {"office_name": "SP Office (Nawada HQ)", "officer_name": "Superintendent of Police", "designation": "SP Nawada", "email": "sp-nawada-bih@nic.in", "category": "District HQ", "mobile": ""},
+    {"office_name": "Nawada Sadar Block", "officer_name": "Block Development Officer", "designation": "BDO Nawada Sadar", "email": "bdo-nawada-bih@nic.in", "category": "Block", "mobile": ""},
+    {"office_name": "Akbarpur Block", "officer_name": "Block Development Officer", "designation": "BDO Akbarpur", "email": "bdo-akbarpur-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Hisua Block", "officer_name": "Block Development Officer", "designation": "BDO Hisua", "email": "bdo-hisua-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Kashichak Block", "officer_name": "Block Development Officer", "designation": "BDO Kashichak", "email": "bdo-kashichak-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Warisaliganj Block", "officer_name": "Block Development Officer", "designation": "BDO Warisaliganj", "email": "bdo-warisaliganj-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Pakribarawan Block", "officer_name": "Block Development Officer", "designation": "BDO Pakribarawan", "email": "bdo-pakribarawan-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Kowakole Block", "officer_name": "Block Development Officer", "designation": "BDO Kowakole", "email": "bdo-kowakole-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Roh Block", "officer_name": "Block Development Officer", "designation": "BDO Roh", "email": "bdo-roh-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Rajauli Block", "officer_name": "Block Development Officer", "designation": "BDO Rajauli", "email": "bdo-rajauli-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Meskaur Block", "officer_name": "Block Development Officer", "designation": "BDO Meskaur", "email": "bdo-meskaur-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Narhat Block", "officer_name": "Block Development Officer", "designation": "BDO Narhat", "email": "bdo-narhat-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Sirdala Block", "officer_name": "Block Development Officer", "designation": "BDO Sirdala", "email": "bdo-sirdala-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Govindpur Block", "officer_name": "Block Development Officer", "designation": "BDO Govindpur", "email": "bdo-govindpur-naw-bih@gov.in", "category": "Block", "mobile": ""},
+    {"office_name": "Nardiganj Block", "officer_name": "Block Development Officer", "designation": "BDO Nardiganj", "email": "bdo-nardiganj-naw-bih@gov.in", "category": "Block", "mobile": ""},
+]
+
+def _check_supabase_table(table_name):
+    """Checks whether a Supabase table exists and is accessible."""
+    if supabase is None:
+        return False
+    try:
+        supabase.table(table_name).select("id").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+def load_email_directory_df():
+    """Loads official Email Directory from Supabase Storage CSV or built-in list (no SQL table needed)."""
+    if supabase is not None:
+        try:
+            raw_bytes = supabase.storage.from_("complaint-documents").download("EMAIL_DIRECTORY_MASTER.csv")
+            if raw_bytes and len(raw_bytes) > 10:
+                df_csv = pd.read_csv(io.BytesIO(raw_bytes), dtype=str).fillna("")
+                if not df_csv.empty:
+                    return df_csv
+        except Exception:
+            pass
+
+    if "email_dir_fallback_df" in st.session_state:
+        return st.session_state["email_dir_fallback_df"].copy()
+
+    return pd.DataFrame(DEFAULT_EMAIL_DIRECTORY)
+
+def save_email_directory_df(df):
+    """Persists Email Directory to Supabase Storage CSV (and session fallback)."""
+    clean_df = df.fillna("").astype(str)
+    st.session_state["email_dir_fallback_df"] = clean_df.copy()
+    if supabase is not None:
+        try:
+            csv_bytes = clean_df.to_csv(index=False).encode("utf-8")
+            supabase.storage.from_("complaint-documents").upload(
+                "EMAIL_DIRECTORY_MASTER.csv",
+                csv_bytes,
+                file_options={"content-type": "text/csv", "x-upsert": "true"}
+            )
+            return True, None
+        except Exception as e:
+            return False, str(e)
+    return True, None
+
+def render_igot_certificates_page(current_code, current_role, assigned_office, officer_name):
+    """Renders the yearly iGOT Certificate Upload & Nodal Dept Patna download repository."""
+    top_c1, top_c2 = st.columns([5, 1.8])
+    with top_c1:
+        st.markdown("### 📜 iGOT Karmayogi Certificate Repository (Yearly)")
+        st.caption("All Block, Subdivision & District level logins can upload their annual iGOT training certificates here for Nodal Department, Patna consolidation.")
+    with top_c2:
+        if st.button("⬅️ Back to Main Dashboard", key="cert_back_dash", use_container_width=True):
+            st.session_state["active_sidebar_page"] = "Dashboard"
+            st.rerun()
+
+    has_cert_table = _check_supabase_table("igot_certificates")
+
+    # Upload Form (Available to ALL login levels)
+    with st.expander("📤 Upload iGOT Certificate", expanded=True):
+        with st.form("igot_cert_upload_form", clear_on_submit=True):
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                cert_year = st.selectbox("📅 Certificate Year *", [2024, 2025, 2026, 2027, 2028], index=2, key="igot_yr")
+                if current_role == "District":
+                    all_off_codes = list(USER_REGISTRY.keys())
+                    sel_off_code = st.selectbox(
+                        "🏢 Office / Jurisdiction *",
+                        all_off_codes,
+                        format_func=lambda c: USER_REGISTRY[c]["name"],
+                        key="igot_adm_off"
+                    )
+                    sel_off_name = USER_REGISTRY[sel_off_code]["name"]
+                else:
+                    sel_off_code = current_code
+                    sel_off_name = assigned_office
+                    st.text_input("🏢 Office / Jurisdiction", value=assigned_office, disabled=True)
+            with c2:
+                emp_df = get_office_employees(sel_off_code, sel_off_name)
+                reg_names = sorted(list(emp_df["officer_name"].dropna().unique())) if not emp_df.empty and "officer_name" in emp_df.columns else []
+                emp_choices = reg_names + ["➕ Enter Name Manually"]
+                sel_emp_opt = st.selectbox("👤 Officer / Staff Name *", emp_choices, key="igot_emp_sel")
+                manual_emp_name = st.text_input("✏️ Or Type Staff Name (if Manual)", placeholder="e.g. Ramesh Kumar", key="igot_emp_manual")
+            with c3:
+                default_desig = "Executive Assistant"
+                if sel_emp_opt != "➕ Enter Name Manually" and not emp_df.empty:
+                    m_row = emp_df[emp_df["officer_name"] == sel_emp_opt]
+                    if not m_row.empty:
+                        default_desig = str(m_row.iloc[0].get("designation") or "Staff")
+                cert_desig = st.text_input("🪪 Designation *", value=default_desig, key="igot_desig")
+                cert_course = st.text_input("📘 iGOT Course / Module Name *", placeholder="e.g. Mission Karmayogi / Cyber Hygiene", key="igot_course")
+
+            cert_file = st.file_uploader("📎 Upload iGOT Certificate (PDF, JPG, PNG) *", type=["pdf", "jpg", "jpeg", "png"], key="igot_file_up")
+
+            if st.form_submit_button("🚀 Save & Upload iGOT Certificate", use_container_width=True):
+                final_emp_name = manual_emp_name.strip() if (sel_emp_opt == "➕ Enter Name Manually" or manual_emp_name.strip()) else sel_emp_opt
+                if not final_emp_name or final_emp_name == "➕ Enter Name Manually":
+                    st.error("Please select or enter the Officer / Staff Name.")
+                elif not cert_course.strip():
+                    st.error("Please enter the iGOT Course / Module Name.")
+                elif cert_file is None:
+                    st.error("Please attach the iGOT Certificate file (PDF, JPG, or PNG).")
+                else:
+                    ext = cert_file.name.split(".")[-1].lower() if "." in cert_file.name else "pdf"
+                    ts_now = int(datetime.now().timestamp())
+                    exact_fname = (
+                        f"IGOTCERT__{cert_year}__{_slug_field(sel_off_code, 'OFF', 24)}__"
+                        f"{_slug_field(final_emp_name, 'Staff', 36)}__{_slug_field(cert_desig, 'Staff', 28)}__"
+                        f"{_slug_field(cert_course, 'Course', 40)}__{ts_now}.{ext}"
+                    )
+                    with st.spinner("Uploading iGOT certificate to cloud repository..."):
+                        up_url = upload_exact_named_file(cert_file, exact_fname)
+                        if up_url and has_cert_table:
+                            try:
+                                supabase.table("igot_certificates").insert({
+                                    "cert_year": int(cert_year),
+                                    "office_code": sel_off_code,
+                                    "office_name": sel_off_name,
+                                    "employee_name": final_emp_name,
+                                    "designation": cert_desig.strip() or "Staff",
+                                    "course_name": cert_course.strip(),
+                                    "file_url": exact_fname,
+                                    "uploaded_by": current_code
+                                }).execute()
+                            except Exception as db_ex:
+                                st.warning(f"File uploaded, table insert note: {db_ex}")
+                    if up_url:
+                        st.success(f"✅ iGOT Certificate for **{final_emp_name}** ({cert_year}) uploaded successfully!")
+                        st.balloons()
+                        st.rerun()
+
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+    st.markdown("#### 📋 Uploaded iGOT Certificates Register & Bulk Nodal Export")
+
+    cert_records = []
+    if has_cert_table:
+        try:
+            t_res = supabase.table("igot_certificates").select("*").order("created_at", desc=True).execute()
+            for r in (t_res.data or []):
+                raw_file = str(r.get("file_url", ""))
+                fname = raw_file.split("/")[-1].split("?")[0]
+                cert_records.append({
+                    "RowID": r.get("id"),
+                    "Year": str(r.get("cert_year", "")),
+                    "Office": r.get("office_name", ""),
+                    "Office Code": r.get("office_code", ""),
+                    "Staff Name": r.get("employee_name", ""),
+                    "Designation": r.get("designation", ""),
+                    "iGOT Course": r.get("course_name", ""),
+                    "Uploaded On": format_chat_timestamp_ist(r.get("created_at")) or str(r.get("created_at", ""))[:10],
+                    "File Name": fname
+                })
+        except Exception:
+            cert_records = []
+
+    if not cert_records and not has_cert_table:
+        raw_objs = list_bucket_objects_by_prefix("IGOTCERT__")
+        for obj in raw_objs:
+            fname = str(obj.get("name", ""))
+            parts = fname.rsplit(".", 1)[0].split("__")
+            if len(parts) >= 7:
+                yr_str, o_code, emp_s, desig_s, course_s, ts_str = parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]
+                o_disp = USER_REGISTRY.get(o_code, {}).get("name", _unslug_field(o_code))
+                try:
+                    up_dt = datetime.fromtimestamp(int(ts_str)).strftime("%Y-%m-%d %I:%M %p")
+                except Exception:
+                    up_dt = str(obj.get("created_at", ""))[:10]
+                cert_records.append({
+                    "RowID": None,
+                    "Year": str(yr_str),
+                    "Office": o_disp,
+                    "Office Code": o_code,
+                    "Staff Name": _unslug_field(emp_s),
+                    "Designation": _unslug_field(desig_s),
+                    "iGOT Course": _unslug_field(course_s),
+                    "Uploaded On": up_dt,
+                    "File Name": fname
+                })
+
+    if cert_records:
+        cdf = pd.DataFrame(cert_records)
+        fc1, fc2, fc3 = st.columns([1.8, 2.5, 3])
+        with fc1:
+            yr_opts = ["All Years"] + sorted(list(cdf["Year"].unique()), reverse=True)
+            sel_yr = st.selectbox("📅 Filter by Year", yr_opts, key="igot_flt_yr")
+        with fc2:
+            if current_role == "District":
+                off_opts = ["All Offices"] + sorted(list(cdf["Office"].unique()))
+                sel_off_flt = st.selectbox("🏢 Filter by Office", off_opts, key="igot_flt_off")
+            else:
+                sel_off_flt = st.selectbox("🏢 View Scope", [assigned_office, "All Offices"], key="igot_blk_scope")
+        with fc3:
+            q_cert = st.text_input("🔍 Search Staff Name or Course", key="igot_flt_q")
+
+        flt_cdf = cdf.copy()
+        if sel_yr != "All Years":
+            flt_cdf = flt_cdf[flt_cdf["Year"] == sel_yr]
+        if sel_off_flt != "All Offices":
+            flt_cdf = flt_cdf[flt_cdf["Office"] == sel_off_flt]
+        if q_cert.strip():
+            ql = q_cert.strip().lower()
+            flt_cdf = flt_cdf[
+                flt_cdf["Staff Name"].str.lower().str.contains(ql, na=False) |
+                flt_cdf["iGOT Course"].str.lower().str.contains(ql, na=False) |
+                flt_cdf["Office"].str.lower().str.contains(ql, na=False)
+            ]
+
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.markdown(f'<div class="metric-card"><div class="metric-title">Certificates Found</div><div class="metric-value">{len(flt_cdf)}</div></div>', unsafe_allow_html=True)
+        with m2:
+            st.markdown(f'<div class="metric-card disposed"><div class="metric-title">Offices Covered</div><div class="metric-value">{flt_cdf["Office"].nunique()}</div></div>', unsafe_allow_html=True)
+        with m3:
+            st.markdown(f'<div class="metric-card rate"><div class="metric-title">Unique Staff</div><div class="metric-value">{flt_cdf["Staff Name"].nunique()}</div></div>', unsafe_allow_html=True)
+
+        st.dataframe(
+            flt_cdf[["Year", "Office", "Staff Name", "Designation", "iGOT Course", "Uploaded On"]],
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # Export Register CSV & Bulk ZIP for Nodal Department Patna
+        exp1, exp2 = st.columns(2)
+        with exp1:
+            cert_csv = flt_cdf[["Year", "Office", "Office Code", "Staff Name", "Designation", "iGOT Course", "Uploaded On"]].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "📥 Download Certificate Register (CSV)",
+                data=cert_csv,
+                file_name=f"Nawada_iGOT_Certificates_{sel_yr.replace(' ', '_')}.csv",
+                mime="text/csv",
+                use_container_width=True,
+                key="dl_igot_csv"
+            )
+        with exp2:
+            if not flt_cdf.empty and st.button("📦 Prepare ZIP Bundle (For Nodal Dept, Patna)", key="btn_prep_igot_zip", use_container_width=True):
+                with st.spinner(f"Bundling {len(flt_cdf)} certificate(s) into ZIP package..."):
+                    zip_buf = io.BytesIO()
+                    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                        zf.writestr(f"iGOT_Index_{sel_yr.replace(' ', '_')}.csv", cert_csv)
+                        for _, r_cert in flt_cdf.iterrows():
+                            f_bytes, f_name, _ = fetch_storage_file_bytes(r_cert["File Name"], bucket_name="complaint-documents")
+                            if f_bytes:
+                                ext = f_name.split(".")[-1] if "." in f_name else "pdf"
+                                folder_name = re.sub(r'[^A-Za-z0-9_\-]', '_', r_cert["Office"])
+                                clean_item = f"{r_cert['Staff Name']}_{r_cert['iGOT Course']}_{r_cert['Year']}.{ext}"
+                                clean_item = re.sub(r'[^A-Za-z0-9_\-\.]', '_', clean_item)
+                                zf.writestr(f"{folder_name}/{clean_item}", f_bytes)
+                    st.session_state["igot_ready_zip_bytes"] = zip_buf.getvalue()
+                    st.session_state["igot_ready_zip_name"] = f"Nawada_iGOT_Certificates_{sel_yr.replace(' ', '_')}.zip"
+
+            if st.session_state.get("igot_ready_zip_bytes"):
+                st.download_button(
+                    "⬇️ Click Here to Download ZIP Bundle",
+                    data=st.session_state["igot_ready_zip_bytes"],
+                    file_name=st.session_state.get("igot_ready_zip_name", "Nawada_iGOT_Certificates.zip"),
+                    mime="application/zip",
+                    use_container_width=True,
+                    key="dl_igot_zip_final"
+                )
+
+        # Individual Certificate Download / Delete
+        if not flt_cdf.empty:
+            st.markdown("##### 📥 Download / Manage Individual Certificate")
+            cert_file_list = flt_cdf["File Name"].tolist()
+            sel_cert_fname = st.selectbox(
+                "Select Certificate to Download:",
+                cert_file_list,
+                format_func=lambda fn: (
+                    f"{flt_cdf[flt_cdf['File Name']==fn].iloc[0]['Staff Name']} — "
+                    f"{flt_cdf[flt_cdf['File Name']==fn].iloc[0]['Office']} "
+                    f"({flt_cdf[flt_cdf['File Name']==fn].iloc[0]['iGOT Course']}, "
+                    f"{flt_cdf[flt_cdf['File Name']==fn].iloc[0]['Year']})"
+                ),
+                key="sel_indiv_igot_cert"
+            )
+            sel_cert_meta = flt_cdf[flt_cdf["File Name"] == sel_cert_fname].iloc[0]
+            dc1, dc2 = st.columns([3, 1.5])
+            with dc1:
+                render_file_action_button(sel_cert_fname, btn_label="📥 Certificate File", key_id=f"igot_dl_{sel_cert_fname}")
+            with dc2:
+                can_del = (current_role == "District") or (sel_cert_meta["Office Code"] == current_code)
+                if can_del:
+                    if st.button("🗑️ Delete Certificate", key=f"del_igot_{sel_cert_fname}", use_container_width=True):
+                        if has_cert_table and sel_cert_meta.get("RowID"):
+                            try:
+                                supabase.table("igot_certificates").delete().eq("id", sel_cert_meta["RowID"]).execute()
+                            except Exception:
+                                pass
+                        delete_bucket_object(sel_cert_fname)
+                        st.success("Certificate deleted.")
+                        st.rerun()
+    else:
+        st.info("📂 No iGOT certificates uploaded yet. Use the upload form above to add certificates.")
+
+def render_important_letters_page(current_code, current_role, assigned_office, officer_name):
+    """Renders the Important Letters & Information Compendium (Admin uploads, all levels download)."""
+    top_c1, top_c2 = st.columns([5, 1.8])
+    with top_c1:
+        st.markdown("### 📂 Important Letters & Official Compendium")
+        st.caption("Central compendium of important circulars, orders, and reference documents for download across all district and block offices.")
+    with top_c2:
+        if st.button("⬅️ Back to Main Dashboard", key="ltr_back_dash", use_container_width=True):
+            st.session_state["active_sidebar_page"] = "Dashboard"
+            st.rerun()
+
+    has_ltr_table = _check_supabase_table("important_letters")
+
+    # Upload Form (District Admin)
+    if current_role == "District":
+        with st.expander("📤 Upload Important Letter / Information to Compendium (Admin)", expanded=True):
+            with st.form("imp_letter_upload_form", clear_on_submit=True):
+                lc1, lc2, lc3 = st.columns([1.4, 2, 2.5])
+                with lc1:
+                    ltr_year = st.selectbox("📅 Year *", [2024, 2025, 2026, 2027, 2028], index=2, key="ltr_yr")
+                with lc2:
+                    ltr_cat = st.selectbox(
+                        "📁 Category *",
+                        ["RTPS & ServicePlus", "General Administration", "IT & e-Governance", "Nodal Dept Patna", "Attendance & Payroll", "Other"],
+                        key="ltr_cat"
+                    )
+                with lc3:
+                    ltr_no = st.text_input("📋 Letter / Memo No. *", placeholder="e.g. Memo-1042/IT", key="ltr_no")
+
+                ltr_subject = st.text_input("📝 Subject / Title of Letter or Information *", placeholder="e.g. Revised RTPS Disposal Timeline & Guidelines", key="ltr_subj")
+                ltr_desc = st.text_area("🗒️ Brief Summary / Key Information (Optional)", height=70, placeholder="Key instructions or reference notes for blocks...", key="ltr_desc")
+                ltr_file = st.file_uploader("📎 Attach Letter / Compendium Document (PDF, JPG, PNG) *", type=["pdf", "jpg", "jpeg", "png"], key="ltr_file_up")
+
+                if st.form_submit_button("🚀 Publish Letter to Compendium", use_container_width=True):
+                    if not ltr_no.strip() or not ltr_subject.strip():
+                        st.error("Please enter both Letter/Memo No. and Subject.")
+                    elif ltr_file is None:
+                        st.error("Please attach the letter document (PDF, JPG, or PNG).")
+                    else:
+                        ext = ltr_file.name.split(".")[-1].lower() if "." in ltr_file.name else "pdf"
+                        ts_now = int(datetime.now().timestamp())
+                        exact_fname = (
+                            f"IMPLETTER__{ltr_year}__{_slug_field(ltr_cat, 'General', 28)}__"
+                            f"{_slug_field(ltr_no, 'Memo', 28)}__{_slug_field(ltr_subject, 'Letter', 55)}__{ts_now}.{ext}"
+                        )
+                        with st.spinner("Publishing document to Compendium..."):
+                            up_url = upload_exact_named_file(ltr_file, exact_fname)
+                            if up_url and has_ltr_table:
+                                try:
+                                    supabase.table("important_letters").insert({
+                                        "letter_year": int(ltr_year),
+                                        "category": ltr_cat,
+                                        "letter_no": ltr_no.strip(),
+                                        "subject": ltr_subject.strip(),
+                                        "description": ltr_desc.strip(),
+                                        "file_url": exact_fname,
+                                        "uploaded_by": current_code
+                                    }).execute()
+                                except Exception as db_ex:
+                                    st.warning(f"File uploaded, table insert note: {db_ex}")
+                        if up_url:
+                            st.success(f"✅ Letter **{ltr_no}** published to Important Letters Compendium!")
+                            st.balloons()
+                            st.rerun()
+
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+    st.markdown("#### 📚 Compendium Archive & Downloads (All Offices)")
+
+    ltr_records = []
+    if has_ltr_table:
+        try:
+            l_res = supabase.table("important_letters").select("*").order("created_at", desc=True).execute()
+            for r in (l_res.data or []):
+                raw_file = str(r.get("file_url", ""))
+                fname = raw_file.split("/")[-1].split("?")[0]
+                ltr_records.append({
+                    "RowID": r.get("id"),
+                    "Year": str(r.get("letter_year", "")),
+                    "Category": r.get("category", ""),
+                    "Letter No.": r.get("letter_no", ""),
+                    "Subject / Information": r.get("subject", ""),
+                    "Summary": r.get("description", ""),
+                    "Published Date": str(r.get("created_at", ""))[:10],
+                    "File Name": fname
+                })
+        except Exception:
+            ltr_records = []
+
+    if not ltr_records and not has_ltr_table:
+        raw_ltrs = list_bucket_objects_by_prefix("IMPLETTER__")
+        for obj in raw_ltrs:
+            fname = str(obj.get("name", ""))
+            parts = fname.rsplit(".", 1)[0].split("__")
+            if len(parts) >= 6:
+                yr_s, cat_s, no_s, subj_s, ts_s = parts[1], parts[2], parts[3], parts[4], parts[5]
+                try:
+                    pub_dt = datetime.fromtimestamp(int(ts_s)).strftime("%Y-%m-%d")
+                except Exception:
+                    pub_dt = str(obj.get("created_at", ""))[:10]
+                ltr_records.append({
+                    "RowID": None,
+                    "Year": str(yr_s),
+                    "Category": _unslug_field(cat_s),
+                    "Letter No.": _unslug_field(no_s),
+                    "Subject / Information": _unslug_field(subj_s),
+                    "Summary": "",
+                    "Published Date": pub_dt,
+                    "File Name": fname
+                })
+
+    if ltr_records:
+        ldf = pd.DataFrame(ltr_records).sort_values("Published Date", ascending=False)
+        lf1, lf2, lf3 = st.columns([1.8, 2.4, 3])
+        with lf1:
+            sel_ly = st.selectbox("📅 Filter Year", ["All Years"] + sorted(list(ldf["Year"].unique()), reverse=True), key="ltr_flt_yr")
+        with lf2:
+            sel_lc = st.selectbox("📁 Filter Category", ["All Categories"] + sorted(list(ldf["Category"].unique())), key="ltr_flt_cat")
+        with lf3:
+            q_ltr = st.text_input("🔍 Search Letter No. or Subject", key="ltr_flt_q")
+
+        flt_ldf = ldf.copy()
+        if sel_ly != "All Years":
+            flt_ldf = flt_ldf[flt_ldf["Year"] == sel_ly]
+        if sel_lc != "All Categories":
+            flt_ldf = flt_ldf[flt_ldf["Category"] == sel_lc]
+        if q_ltr.strip():
+            ql = q_ltr.strip().lower()
+            flt_ldf = flt_ldf[
+                flt_ldf["Letter No."].str.lower().str.contains(ql, na=False) |
+                flt_ldf["Subject / Information"].str.lower().str.contains(ql, na=False) |
+                flt_ldf["Category"].str.lower().str.contains(ql, na=False)
+            ]
+
+        show_lcols = ["Year", "Category", "Letter No.", "Subject / Information", "Summary", "Published Date"]
+        valid_lcols = [c for c in show_lcols if c in flt_ldf.columns]
+        st.dataframe(
+            flt_ldf[valid_lcols],
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.markdown("##### 📥 Download Letters / Circulars")
+        for idx, l_row in flt_ldf.reset_index(drop=True).iterrows():
+            fn = l_row["File Name"]
+            col_info, col_dl, col_del = st.columns([3.5, 2.2, 1.0])
+            with col_info:
+                st.markdown(f"📄 **{l_row['Letter No.']}** ({l_row['Year']} • {l_row['Category']}) — {l_row['Subject / Information']}")
+                if str(l_row.get("Summary", "")).strip():
+                    st.caption(l_row["Summary"])
+            with col_dl:
+                render_file_action_button(fn, btn_label=f"📥 Download ({l_row['Letter No.']})", key_id=f"ltr_dl_{idx}_{fn}")
+            with col_del:
+                if current_role == "District":
+                    if st.button("🗑️ Delete", key=f"ltr_del_{idx}_{fn}", use_container_width=True):
+                        if has_ltr_table and l_row.get("RowID"):
+                            try:
+                                supabase.table("important_letters").delete().eq("id", l_row["RowID"]).execute()
+                            except Exception:
+                                pass
+                        delete_bucket_object(fn)
+                        st.success("Letter removed.")
+                        st.rerun()
+    else:
+        st.info("📂 No important letters uploaded to the Compendium yet.")
+
+def render_email_directory_page(current_code, current_role, assigned_office, officer_name):
+    """Renders the searchable official Email Directory for all users + Admin management."""
+    top_c1, top_c2, top_c3 = st.columns([4.2, 1.9, 1.6])
+    with top_c1:
+        st.markdown("### 📧 Nawada District Official Email Directory")
+        st.caption("Search official government emails across District HQ, Subdivisions, and all 14 Blocks.")
+    with top_c2:
+        st.link_button("🌐 Open NIC / Gov Mail", EMAIL_DIRECTORY_PORTAL_URL, use_container_width=True)
+    with top_c3:
+        if st.button("⬅️ Back to Main Dashboard", key="email_back_dash", use_container_width=True):
+            st.session_state["active_sidebar_page"] = "Dashboard"
+            st.rerun()
+
+    email_df = load_email_directory_df()
+
+    # Search & Filter Controls (Available to ALL users)
+    sc1, sc2 = st.columns([4, 2])
+    with sc1:
+        search_email_q = st.text_input(
+            "🔍 Search Any Email (by Office, Officer Name, Designation, or Email ID)",
+            placeholder="Type e.g. 'Hisua', 'RTPS', 'bdo', 'nic.in', 'DM'...",
+            key="email_dir_search_box"
+        )
+    with sc2:
+        cat_opts = ["All Categories"] + sorted(list(email_df["category"].dropna().unique())) if "category" in email_df.columns else ["All Categories"]
+        sel_email_cat = st.selectbox("🏢 Filter Level / Category", cat_opts, key="email_dir_cat_flt")
+
+    flt_edf = email_df.copy()
+    if sel_email_cat != "All Categories" and "category" in flt_edf.columns:
+        flt_edf = flt_edf[flt_edf["category"] == sel_email_cat]
+    if search_email_q.strip():
+        q = search_email_q.strip().lower()
+        mask = pd.Series(False, index=flt_edf.index)
+        for col in ["office_name", "officer_name", "designation", "email", "category", "mobile"]:
+            if col in flt_edf.columns:
+                mask = mask | flt_edf[col].astype(str).str.lower().str.contains(q, na=False)
+        flt_edf = flt_edf[mask]
+
+    st.info(f"📬 Showing **{len(flt_edf)}** matching official email record(s).")
+
+    display_cols = [c for c in ["category", "office_name", "officer_name", "designation", "email", "mobile"] if c in flt_edf.columns]
+    rename_map = {
+        "category": "Level",
+        "office_name": "Office / Department",
+        "officer_name": "Officer / Desk",
+        "designation": "Designation",
+        "email": "Official Email ID",
+        "mobile": "Contact"
+    }
+    st.dataframe(
+        flt_edf[display_cols].rename(columns=rename_map),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    dir_csv = flt_edf[display_cols].to_csv(index=False).encode("utf-8")
+    st.download_button(
+        "📥 Download Email Directory (CSV)",
+        data=dir_csv,
+        file_name="Nawada_Official_Email_Directory.csv",
+        mime="text/csv",
+        key="dl_email_dir_csv"
+    )
+
+    # District Admin Management Section
+    if current_role == "District":
+        st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+        with st.expander("➕ Add / Update / Bulk Import Email Directory (Admin Only)", expanded=False):
+            em_t1, em_t2, em_t3 = st.tabs(["➕ Add / Update Single Email", "📥 Bulk Upload CSV", "🗑️ Delete Entry"])
+            with em_t1:
+                with st.form("add_email_dir_form", clear_on_submit=True):
+                    ec1, ec2 = st.columns(2)
+                    with ec1:
+                        e_cat = st.selectbox("Level / Category", ["District HQ", "Subdivision", "Block", "Nodal Dept Patna", "Other"], key="em_add_cat")
+                        e_off = st.text_input("Office / Department Name *", placeholder="e.g. Hisua Block", key="em_add_off")
+                        e_name = st.text_input("Officer / Desk Name", placeholder="e.g. BDO Hisua", key="em_add_name")
+                    with ec2:
+                        e_desig = st.text_input("Designation", placeholder="e.g. Block Development Officer", key="em_add_desig")
+                        e_mail = st.text_input("Official Email ID *", placeholder="e.g. bdo-hisua-naw-bih@gov.in", key="em_add_mail")
+                        e_mob = st.text_input("Contact / Phone (Optional)", key="em_add_mob")
+                    if st.form_submit_button("💾 Save to Email Directory", use_container_width=True):
+                        if not e_off.strip() or not e_mail.strip():
+                            st.error("Office Name and Email ID are required.")
+                        else:
+                            new_row = pd.DataFrame([{
+                                "office_name": e_off.strip(),
+                                "officer_name": e_name.strip() or e_off.strip(),
+                                "designation": e_desig.strip() or "Officer",
+                                "email": e_mail.strip(),
+                                "category": e_cat,
+                                "mobile": e_mob.strip()
+                            }])
+                            updated_df = pd.concat([email_df, new_row], ignore_index=True).drop_duplicates(subset=["email"], keep="last")
+                            ok, err = save_email_directory_df(updated_df)
+                            if ok:
+                                st.success(f"✅ Email `{e_mail.strip()}` saved to directory!")
+                                st.rerun()
+                            else:
+                                st.warning(f"Saved for active session (Cloud storage note: {err})")
+                                st.rerun()
+            with em_t2:
+                st.caption("Upload a CSV with columns: `office_name`, `officer_name`, `designation`, `email`, `category`, `mobile`.")
+                up_em_csv = st.file_uploader("Upload Email Directory CSV", type=["csv"], key="em_bulk_csv")
+                if up_em_csv is not None:
+                    try:
+                        inc_df = pd.read_csv(up_em_csv, dtype=str).fillna("")
+                        if "email" in inc_df.columns:
+                            for req_c in ["office_name", "officer_name", "designation", "category", "mobile"]:
+                                if req_c not in inc_df.columns:
+                                    inc_df[req_c] = ""
+                            merged_df = pd.concat([email_df, inc_df[["office_name", "officer_name", "designation", "email", "category", "mobile"]]], ignore_index=True).drop_duplicates(subset=["email"], keep="last")
+                            if st.button("🚀 Import & Merge Email Directory", key="btn_merge_em_csv"):
+                                ok, err = save_email_directory_df(merged_df)
+                                st.success(f"✅ Directory updated with {len(merged_df)} total entries!")
+                                st.rerun()
+                        else:
+                            st.error("CSV must contain an `email` column.")
+                    except Exception as ex:
+                        st.error(f"CSV error: {ex}")
+            with em_t3:
+                if not email_df.empty and "email" in email_df.columns:
+                    del_em = st.selectbox("Select Email to Remove", ["-- Select --"] + sorted(list(email_df["email"].unique())), key="em_del_sel")
+                    if del_em != "-- Select --" and st.button(f"⚠️ Remove `{del_em}`", key="btn_del_em_confirm"):
+                        trimmed_df = email_df[email_df["email"] != del_em].reset_index(drop=True)
+                        save_email_directory_df(trimmed_df)
+                        st.success(f"Removed `{del_em}`.")
+                        st.rerun()
+
+# ============================================================
 # 7. PDF REPORT GENERATION (fpdf2)
 # ============================================================
 
@@ -2218,29 +2904,41 @@ else:
         </div>
     """, unsafe_allow_html=True)
 
-    # ── LEFT SIDEBAR MENU: RTPS PORTAL (BELOW PROFILE) ──
-    st.sidebar.markdown(
-        '<p style="color:#93c5fd !important; font-size:11.5px !important; font-weight:700 !important; '
-        'letter-spacing:0.9px !important; text-transform:uppercase !important; margin:4px 0 8px 2px !important;">'
-        '🌐 External Portal Menu</p>',
-        unsafe_allow_html=True
-    )
-    active_rtps_url = normalize_portal_url(st.session_state.get("rtps_portal_url", RTPS_PORTAL_URL))
-    st.sidebar.link_button("🌐 RTPS Portal", active_rtps_url, use_container_width=True)
+    # ── LEFT SIDEBAR MENU (BELOW PROFILE) ──
+    active_page = st.session_state.get("active_sidebar_page", "Dashboard")
+    st.sidebar.link_button("🌐 RTPS Monitoring Portal", normalize_portal_url(RTPS_PORTAL_URL), use_container_width=True)
 
-    with st.sidebar.expander("🔗 Paste / Edit RTPS Link", expanded=False):
-        pasted_rtps_url = st.text_input(
-            "RTPS Portal URL",
-            value=active_rtps_url,
-            placeholder="https://serviceonline.bihar.gov.in/",
-            key="sidebar_rtps_link_input"
-        )
-        if st.button("💾 Save RTPS Link", key="btn_save_rtps_link", use_container_width=True):
-            clean_rtps = normalize_portal_url(pasted_rtps_url)
-            st.session_state["rtps_portal_url"] = clean_rtps
-            st.success("✅ RTPS link updated!")
+    if st.sidebar.button(
+        "📜 Certificate Upload",
+        key="nav_btn_certificates",
+        type="primary" if active_page == "Certificates" else "secondary",
+        use_container_width=True
+    ):
+        st.session_state["active_sidebar_page"] = "Certificates"
+        st.rerun()
+
+    if st.sidebar.button(
+        "📂 Important Letter",
+        key="nav_btn_letters",
+        type="primary" if active_page == "Letters" else "secondary",
+        use_container_width=True
+    ):
+        st.session_state["active_sidebar_page"] = "Letters"
+        st.rerun()
+
+    if st.sidebar.button(
+        "📧 Email Directory",
+        key="nav_btn_email_dir",
+        type="primary" if active_page == "EmailDirectory" else "secondary",
+        use_container_width=True
+    ):
+        st.session_state["active_sidebar_page"] = "EmailDirectory"
+        st.rerun()
+
+    if active_page != "Dashboard":
+        if st.sidebar.button("🏠 Main Dashboard", key="nav_btn_dashboard", use_container_width=True):
+            st.session_state["active_sidebar_page"] = "Dashboard"
             st.rerun()
-        st.caption(f"Active link: {active_rtps_url}")
 
     # Sidebar action buttons
     st.sidebar.markdown("---")
@@ -2252,6 +2950,7 @@ else:
         st.session_state["authenticated"] = False
         st.session_state["current_user"] = None
         st.session_state["otp_sent"] = False
+        st.session_state["active_sidebar_page"] = "Dashboard"
         if "session_auth" in st.query_params:
             del st.query_params["session_auth"]
         st.rerun()
@@ -2317,6 +3016,20 @@ else:
                 st.markdown(f'<div class="dossier-content-atr">✅ {atr_text}</div>', unsafe_allow_html=True)
             raw_atr_file = str(row_data.get('ATR Response File URL', ''))
             render_file_action_button(raw_atr_file, btn_label="📄 View ATR Document", key_id=f"{key_prefix}_atr_{row_data.get('Complaint ID')}")
+
+    # ── SIDEBAR PAGE ROUTING ──
+    if active_page == "Certificates":
+        render_igot_certificates_page(current_code, current_role, assigned_office, officer_name)
+        render_portal_footer()
+        st.stop()
+    elif active_page == "Letters":
+        render_important_letters_page(current_code, current_role, assigned_office, officer_name)
+        render_portal_footer()
+        st.stop()
+    elif active_page == "EmailDirectory":
+        render_email_directory_page(current_code, current_role, assigned_office, officer_name)
+        render_portal_footer()
+        st.stop()
 
     # Pre-fetch Office Chat messages once per run for live "🔴 New" tab badge
     shared_chat_df = load_office_messages()
