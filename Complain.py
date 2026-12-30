@@ -1057,7 +1057,7 @@ st.markdown("""
 USER_REGISTRY = {
     "OFF-SADAR-SDO": {"name": "Sadar Subdivision Office (Nawada)", "role": "Block"},
     "OFF-RAJAULI-SDO": {"name": "Rajauli Subdivision Office", "role": "Block"},
-    "OFF-DM-RTPS": {"name": "DM RTPS Cell (Nawada HQ)", "role": "Block"},
+    "OFF-DM-RTPS": {"name": "DM RTPS Cell (Nawada HQ)", "role": "District"},
     "OFF-SP-HQ": {"name": "SP Office (Nawada HQ)", "role": "Block"},
     "BLK-NW-SADAR": {"name": "Nawada Sadar Block", "role": "Block"},
     "BLK-AKBARPUR": {"name": "Akbarpur Block", "role": "Block"},
@@ -1157,26 +1157,21 @@ def resolve_user_account(user_code):
         return None, None
 
     # 1. Check static USER_REGISTRY (exact or case-insensitive)
-    if raw in USER_REGISTRY:
-        reg = USER_REGISTRY[raw]
-        return raw, {
-            "name": reg["name"],
-            "role": reg["role"],
-            "display_role": reg["role"],
-            "parent_office_code": raw,
-            "is_static": True,
-            "profile": None
-        }
     raw_up = raw.upper()
-    if raw_up in USER_REGISTRY:
-        reg = USER_REGISTRY[raw_up]
-        return raw_up, {
+    matched_static = raw if raw in USER_REGISTRY else (raw_up if raw_up in USER_REGISTRY else None)
+    if matched_static:
+        reg = USER_REGISTRY[matched_static]
+        prof = get_user_profile(matched_static)
+        eff_role = reg["role"]
+        if prof and str(prof.get("role", "")).strip().lower() == "district":
+            eff_role = "District"
+        return matched_static, {
             "name": reg["name"],
-            "role": reg["role"],
-            "display_role": reg["role"],
-            "parent_office_code": raw_up,
+            "role": eff_role,
+            "display_role": eff_role,
+            "parent_office_code": matched_static,
             "is_static": True,
-            "profile": None
+            "profile": prof
         }
 
     # 2. Check registered employee / executive profiles in Supabase user_profiles
@@ -4455,7 +4450,7 @@ else:
             with emp_mgmt_tab2:
                 st.markdown("#### ➕ Add or Reassign Single Employee / Executive")
                 with st.form("admin_single_emp_form"):
-                    office_names_list = [v["name"] for k, v in USER_REGISTRY.items() if v.get("role") != "District"]
+                    office_names_list = [v["name"] for k, v in USER_REGISTRY.items() if k != "ADMIN-NAWADA-DM"]
                     s_col1, s_col2 = st.columns(2)
                     with s_col1:
                         sel_office_name = st.selectbox("Select Office / Block Jurisdiction *", office_names_list, key="adm_s_off")
@@ -4570,7 +4565,7 @@ else:
                         st.rerun()
 
             # Compute open thread/message counts per office
-            office_codes = [k for k, v in USER_REGISTRY.items() if v.get("role") != "District"]
+            office_codes = [k for k, v in USER_REGISTRY.items() if k != "ADMIN-NAWADA-DM"]
             open_by_office = {}
             total_open_cnt = 0
             if not all_chat_df.empty and "status" in all_chat_df.columns:
