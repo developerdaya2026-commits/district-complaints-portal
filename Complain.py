@@ -1105,28 +1105,108 @@ for key, default in [
     if key not in st.session_state:
         st.session_state[key] = default
 
-if not st.session_state["authenticated"]:
-    persisted_user = st.query_params.get("session_auth", None)
-    if persisted_user and persisted_user in USER_REGISTRY:
-        st.session_state["authenticated"] = True
-        st.session_state["current_user"] = persisted_user
-
 
 # ============================================================
 # 6. HELPER FUNCTIONS
 # ============================================================
 
 def get_user_profile(user_code):
-    """Fetches official officer profile from Supabase user_profiles table."""
+    """Fetches official officer profile from Supabase user_profiles table (exact or case-insensitive)."""
     if supabase is None or not user_code:
         return None
+    raw_code = str(user_code).strip()
     try:
-        res = supabase.table("user_profiles").select("*").eq("user_code", user_code).execute()
+        res = supabase.table("user_profiles").select("*").eq("user_code", raw_code).execute()
         if res.data and len(res.data) > 0:
             return res.data[0]
+        if raw_code.upper() != raw_code:
+            res_u = supabase.table("user_profiles").select("*").eq("user_code", raw_code.upper()).execute()
+            if res_u.data and len(res_u.data) > 0:
+                return res_u.data[0]
+        # Safe case-insensitive fallback without SQL LIKE wildcard issues
+        res_all = supabase.table("user_profiles").select("*").execute()
+        low = raw_code.lower()
+        for row in (res_all.data or []):
+            if str(row.get("user_code", "")).strip().lower() == low:
+                return row
     except Exception:
         pass
     return None
+
+def _find_parent_office_code(emp_code, emp_office_name):
+    """Maps an employee code or office name back to its canonical USER_REGISTRY office code."""
+    code_up = str(emp_code or "").strip().upper()
+    if code_up in USER_REGISTRY:
+        return code_up
+    off_low = str(emp_office_name or "").strip().lower()
+    if off_low:
+        for reg_code, reg_info in USER_REGISTRY.items():
+            if reg_info.get("name", "").strip().lower() == off_low:
+                return reg_code
+    for reg_code in USER_REGISTRY:
+        if code_up.startswith(f"{reg_code}-") or code_up.startswith(f"{reg_code}_"):
+            return reg_code
+    return code_up
+
+def resolve_user_account(user_code):
+    """Resolves a login ID from either static USER_REGISTRY or Supabase user_profiles.
+    Returns (canonical_user_code, account_info_dict) or (None, None).
+    """
+    raw = str(user_code or "").strip()
+    if not raw:
+        return None, None
+
+    # 1. Check static USER_REGISTRY (exact or case-insensitive)
+    if raw in USER_REGISTRY:
+        reg = USER_REGISTRY[raw]
+        return raw, {
+            "name": reg["name"],
+            "role": reg["role"],
+            "display_role": reg["role"],
+            "parent_office_code": raw,
+            "is_static": True,
+            "profile": None
+        }
+    raw_up = raw.upper()
+    if raw_up in USER_REGISTRY:
+        reg = USER_REGISTRY[raw_up]
+        return raw_up, {
+            "name": reg["name"],
+            "role": reg["role"],
+            "display_role": reg["role"],
+            "parent_office_code": raw_up,
+            "is_static": True,
+            "profile": None
+        }
+
+    # 2. Check registered employee / executive profiles in Supabase user_profiles
+    prof = get_user_profile(raw)
+    if prof:
+        canonical = str(prof.get("user_code") or raw).strip()
+        raw_role = str(prof.get("role") or "Block").strip()
+        portal_role = "District" if raw_role.lower() == "district" else "Block"
+        off_name = str(prof.get("office_name") or "").strip()
+        parent_code = _find_parent_office_code(canonical, off_name)
+        if not off_name and parent_code in USER_REGISTRY:
+            off_name = USER_REGISTRY[parent_code]["name"]
+        return canonical, {
+            "name": off_name or canonical,
+            "role": portal_role,
+            "display_role": raw_role,
+            "parent_office_code": parent_code,
+            "is_static": False,
+            "profile": prof
+        }
+
+    return None, None
+
+if not st.session_state["authenticated"]:
+    persisted_user = st.query_params.get("session_auth", None)
+    if persisted_user:
+        resolved_uid, _ = resolve_user_account(persisted_user)
+        if resolved_uid:
+            st.session_state["authenticated"] = True
+            st.session_state["current_user"] = resolved_uid
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_image_as_base64(url):
@@ -1578,7 +1658,7 @@ def _parse_utc_dt(ts_val):
     except Exception:
         return None
 
-def get_chat_unread_info(all_msgs_df, user_role, user_code):
+def get_chat_unread_info(all_msgs_df, user_role, user_code, parent_office_code=None):
     """Returns (unread_count, latest_incoming_dt) for blinking tab badge alert."""
     if all_msgs_df is None or all_msgs_df.empty:
         return 0, None
@@ -1586,6 +1666,7 @@ def get_chat_unread_info(all_msgs_df, user_role, user_code):
     last_seen_dt = _parse_utc_dt(st.session_state.get(f"chat_last_seen_{user_code}", ""))
     unread_cnt = 0
     latest_dt = None
+    office_match_codes = {c for c in (user_code, parent_office_code) if c}
 
     for _, row in all_msgs_df.iterrows():
         s_code = str(row.get("sender_code", "")).strip()
@@ -1597,12 +1678,12 @@ def get_chat_unread_info(all_msgs_df, user_role, user_code):
         event_dts = []
         if user_role == "Block":
             # New broadcast circular or direct message from District Admin
-            if s_role == "district" and t_code in ("ALL", user_code) and status_val == "open":
+            if s_role == "district" and (t_code == "ALL" or t_code in office_match_codes) and status_val == "open":
                 ev = _parse_utc_dt(row.get("created_at"))
                 if ev:
                     event_dts.append(ev)
             # Admin reply on this office's message
-            if s_code == user_code and adm_rep:
+            if s_code in office_match_codes and adm_rep:
                 ev = _parse_utc_dt(row.get("replied_at") or row.get("created_at"))
                 if ev:
                     event_dts.append(ev)
@@ -2806,8 +2887,8 @@ if not st.session_state["authenticated"]:
         if not st.session_state["otp_sent"]:
             with st.container():
                 input_uid = st.text_input(
-                    "🏢 Official Office Code (User ID)",
-                    placeholder="e.g., BLK-NW-SADAR or ADMIN-NAWADA-DM"
+                    "🏢 Official Office / Employee Code (User ID)",
+                    placeholder="e.g., BLK-NW-SADAR, OFF-DM-RTPS-EMP01 or ADMIN-NAWADA-DM"
                 ).strip()
                 input_pwd = st.text_input(
                     "🔑 System Password",
@@ -2816,11 +2897,18 @@ if not st.session_state["authenticated"]:
                 )
 
                 if st.button("🔐 Verify Credentials & Request OTP", use_container_width=True):
-                    if input_uid in USER_REGISTRY and input_pwd == st.session_state["password_db"].get(input_uid):
-                        st.session_state["otp_sent"] = True
-                        st.session_state["temp_uid"] = input_uid
-                        st.success("✅ Credentials verified! OTP dispatched to registered nodal mobile.")
-                        st.rerun()
+                    resolved_uid, resolved_info = resolve_user_account(input_uid)
+                    if resolved_uid and resolved_info:
+                        st.session_state["password_db"].setdefault(resolved_uid, "Nawada@123")
+                        expected_pwd = st.session_state["password_db"].get(resolved_uid, "Nawada@123")
+                        if input_pwd == expected_pwd:
+                            st.session_state["otp_sent"] = True
+                            st.session_state["temp_uid"] = resolved_uid
+                            st.session_state["temp_user_info"] = resolved_info
+                            st.success("✅ Credentials verified! OTP dispatched to registered nodal mobile.")
+                            st.rerun()
+                        else:
+                            st.error("❌ Invalid Office Code or Password. Access Denied.")
                     else:
                         st.error("❌ Invalid Office Code or Password. Access Denied.")
 
@@ -2833,7 +2921,8 @@ if not st.session_state["authenticated"]:
 
         else:
             with st.container():
-                st.info(f"🔑 Session Active for Code: `{st.session_state['temp_uid']}`")
+                temp_uid = st.session_state.get("temp_uid")
+                st.info(f"🔑 Session Active for Code: `{temp_uid}`")
                 input_otp = st.text_input(
                     "🔢 Enter 4-Digit Verification OTP",
                     type="password",
@@ -2841,7 +2930,10 @@ if not st.session_state["authenticated"]:
                     placeholder="Enter OTP received"
                 )
 
-                user_role = USER_REGISTRY[st.session_state["temp_uid"]]["role"]
+                temp_info = st.session_state.get("temp_user_info")
+                if not temp_info:
+                    _, temp_info = resolve_user_account(temp_uid)
+                user_role = (temp_info or {}).get("role", "Block")
                 required_otp = "9999" if user_role == "District" else "1234"
                 st.caption(f"💡 Testing: Use OTP **`{required_otp}`** for {user_role} level access.")
 
@@ -2850,8 +2942,8 @@ if not st.session_state["authenticated"]:
                     if st.button("✅ Verify OTP & Login", use_container_width=True):
                         if input_otp == required_otp:
                             st.session_state["authenticated"] = True
-                            st.session_state["current_user"] = st.session_state["temp_uid"]
-                            st.query_params["session_auth"] = st.session_state["temp_uid"]
+                            st.session_state["current_user"] = temp_uid
+                            st.query_params["session_auth"] = temp_uid
                             st.success("🚀 Authorization Successful! Connecting to secure server...")
                             st.rerun()
                         else:
@@ -2860,19 +2952,31 @@ if not st.session_state["authenticated"]:
                     if st.button("↩️ Back to Login", use_container_width=True):
                         st.session_state["otp_sent"] = False
                         st.session_state["temp_uid"] = None
+                        st.session_state["temp_user_info"] = None
                         st.rerun()
 
 # ============================================================
 # 11. POST-LOGIN: MAIN APPLICATION
 # ============================================================
 else:
-    user_info = USER_REGISTRY[st.session_state["current_user"]]
+    canonical_uid, user_info = resolve_user_account(st.session_state["current_user"])
+    if not canonical_uid or not user_info:
+        st.session_state["authenticated"] = False
+        st.session_state["current_user"] = None
+        st.session_state["otp_sent"] = False
+        st.session_state["temp_uid"] = None
+        if "session_auth" in st.query_params:
+            del st.query_params["session_auth"]
+        st.rerun()
+
+    st.session_state["current_user"] = canonical_uid
     current_role = user_info["role"]
     assigned_office = user_info["name"]
-    current_code = st.session_state["current_user"]
+    current_code = canonical_uid
+    parent_office_code = user_info.get("parent_office_code") or canonical_uid
 
     # ── SIDEBAR PROFILE ──
-    profile_data = get_user_profile(current_code)
+    profile_data = user_info.get("profile") or get_user_profile(current_code)
 
     if profile_data:
         officer_name = profile_data.get("officer_name") or "Authorized Officer"
@@ -3040,7 +3144,7 @@ else:
     if current_role == "Block":
         st.markdown(f"### 📝 Welcome — {assigned_office}")
 
-        blk_unread_cnt, blk_latest_dt = get_chat_unread_info(shared_chat_df, "Block", current_code)
+        blk_unread_cnt, blk_latest_dt = get_chat_unread_info(shared_chat_df, "Block", current_code, parent_office_code)
         blk_chat_tab_title = "💬 Office Chat & Help Desk 🔴 New" if blk_unread_cnt > 0 else "💬 Office Chat & Help Desk"
         if blk_unread_cnt > 0:
             inject_chat_blink_css(tab_index=4)
@@ -3098,7 +3202,11 @@ else:
             st.subheader("📋 Historical Ledger & ATR Inspector")
 
             if not df_global.empty and 'Submitted By Code' in df_global.columns:
-                filtered_df = df_global[df_global['Submitted By Code'] == current_code]
+                filtered_df = df_global[
+                    (df_global['Submitted By Code'] == current_code) |
+                    (df_global['Submitted By Code'] == parent_office_code) |
+                    (df_global['Jurisdiction'] == assigned_office)
+                ]
                 if filtered_df.empty:
                     st.info("📂 No past grievances found for this office.")
                 else:
@@ -3294,7 +3402,7 @@ else:
                                 a_days = int(st.session_state.get(f"att_abs_{idx}", 0))
                                 payload = {
                                     "month": selected_month, "year": selected_year,
-                                    "office_code": current_code, "office_name": assigned_office,
+                                    "office_code": parent_office_code, "office_name": assigned_office,
                                     "employee_name": emp_name,
                                     "designation": emp_row.get("designation", "Staff"),
                                     "attendance_status": st.session_state.get(f"att_stat_{idx}", "Present"),
@@ -3324,8 +3432,8 @@ else:
             if not blk_all_msgs.empty:
                 blk_view_df = blk_all_msgs[
                     (blk_all_msgs["target_office_code"].astype(str).str.strip() == "ALL") |
-                    (blk_all_msgs["sender_code"].astype(str).str.strip() == current_code) |
-                    (blk_all_msgs["target_office_code"].astype(str).str.strip() == current_code)
+                    (blk_all_msgs["sender_code"].astype(str).str.strip().isin([current_code, parent_office_code])) |
+                    (blk_all_msgs["target_office_code"].astype(str).str.strip().isin([current_code, parent_office_code]))
                 ].copy()
                 blk_open_cnt = len(blk_view_df[blk_view_df["status"].astype(str).str.lower() == "open"])
             else:
@@ -3376,7 +3484,7 @@ else:
                         st.warning("Please enter a message before sending.")
                     else:
                         blk_sender_lbl = f"{assigned_office} ({officer_name})" if officer_name and officer_name != "Authorized Officer" else assigned_office
-                        if send_office_message(current_code, blk_sender_lbl, "Block", current_code, blk_msg_input):
+                        if send_office_message(current_code, blk_sender_lbl, "Block", parent_office_code, blk_msg_input):
                             mark_chat_as_read(current_code, blk_latest_dt)
                             st.success("✅ Message sent to District HQ!")
                             st.rerun()
@@ -3875,14 +3983,39 @@ else:
         with adm_tab4:
             st.subheader("🔑 Central Credentials & Security Desk")
 
+            # Build combined account directory (Static Office Nodes + Registered Staff in user_profiles)
+            combined_accounts = {
+                k: {"name": v["name"], "role": v["role"], "source": "Office Node"}
+                for k, v in USER_REGISTRY.items()
+            }
+            if supabase is not None:
+                try:
+                    sec_prof_res = supabase.table("user_profiles").select("user_code,officer_name,office_name,role").execute()
+                    for pr in (sec_prof_res.data or []):
+                        uc = str(pr.get("user_code") or "").strip()
+                        if uc and uc not in combined_accounts:
+                            o_nm = str(pr.get("office_name") or "").strip()
+                            s_nm = str(pr.get("officer_name") or "").strip()
+                            combined_accounts[uc] = {
+                                "name": f"{s_nm} ({o_nm})" if s_nm and o_nm else (o_nm or s_nm or uc),
+                                "role": str(pr.get("role") or "Block"),
+                                "source": "Staff Profile"
+                            }
+                except Exception:
+                    pass
+
             sec_c1, sec_c2 = st.columns([3, 2])
             with sec_c1:
-                target_user = st.selectbox("🏢 Select Office Node", list(USER_REGISTRY.keys()))
-                target_info = USER_REGISTRY[target_user]
+                target_user = st.selectbox(
+                    "🏢 Select Office Node or Staff Account",
+                    list(combined_accounts.keys()),
+                    format_func=lambda c: f"{c} — {combined_accounts[c]['name']}"
+                )
+                target_info = combined_accounts[target_user]
                 st.markdown(f"""
                 <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px; margin:8px 0;">
-                    <p style="margin:0; font-size:14px;"><b>Office:</b> {target_info['name']}</p>
-                    <p style="margin:4px 0 0 0; font-size:14px;"><b>Role:</b> {target_info['role']} Level</p>
+                    <p style="margin:0; font-size:14px;"><b>Account / Office:</b> {target_info['name']}</p>
+                    <p style="margin:4px 0 0 0; font-size:14px;"><b>Role:</b> {target_info['role']} Level ({target_info['source']})</p>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -3891,10 +4024,10 @@ else:
                     st.success(f"🔐 Password for **{target_user}** reset to `Nawada@123`.")
 
             with sec_c2:
-                st.markdown("#### 📋 Registered Office Nodes")
+                st.markdown("#### 📋 Registered Accounts")
                 office_list = pd.DataFrame([
-                    {"Code": k, "Name": v["name"], "Role": v["role"]}
-                    for k, v in USER_REGISTRY.items()
+                    {"Code": k, "Name": v["name"], "Role": v["role"], "Type": v["source"]}
+                    for k, v in combined_accounts.items()
                 ])
                 st.dataframe(office_list, hide_index=True, use_container_width=True, height=400)
 
